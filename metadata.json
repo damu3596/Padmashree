@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "Design, configure, and talk to custom AI voice agents in real time with live audio streaming, voice previews, and interactive tools.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

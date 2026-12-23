@@ -1,0 +1,711 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Check, Menu, Phone, PhoneOff } from 'lucide-react';
+import { AgentBuilderPanel } from './components/AgentBuilderPanel';
+import { SipTrunkPanel } from './components/SipTrunkPanel';
+import { LeadsEnquiriesView } from './components/LeadsEnquiriesView';
+import { LiveOperationsView } from './components/LiveOperationsView';
+import { LiveVoiceStage } from './components/LiveVoiceStage';
+import { SessionHistoryView } from './components/SessionHistoryView';
+import { Sidebar, WorkspaceView } from './components/Sidebar';
+import { TelecmiPhonePanel } from './components/TelecmiPhonePanel';
+import { UsageBillingView } from './components/UsageBillingView';
+import { PRIYA_AGENT, STARTER_AGENTS } from './lib/defaultAgents';
+import { useLiveVoiceSession } from './hooks/useLiveVoiceSession';
+import { DEFAULT_PRICING_CONFIG } from './lib/pricing';
+import {
+  CallSessionRecord,
+  CustomerLead,
+  LeadSyncConfig,
+  PricingConfig,
+  VoiceAgent,
+} from './types/agent';
+
+const AGENTS_STORAGE_KEY = 'cadence.voice_agents.v1';
+const HISTORY_STORAGE_KEY = 'cadence.call_history.v1';
+const PRICING_STORAGE_KEY = 'cadence.pricing_config.v1';
+
+const DEFAULT_LEAD_SYNC_CONFIG: LeadSyncConfig = {
+  enabled: false,
+  targetType: 'google_sheets',
+  webhookUrl: '',
+  autoSyncOnCapture: true,
+  customHeaderName: 'X-Webhook-Secret',
+  hasSecretEnv: false,
+  lastTestAt: null,
+  lastTestOk: null,
+  lastTestStatus: null,
+  lastTestMessage: null,
+};
+
+function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
+  if (agent.id !== PRIYA_AGENT.id) return agent;
+  const freshSaveTool = PRIYA_AGENT.tools.find((t) => t.name === 'saveCrmLead');
+  if (!freshSaveTool) return agent;
+  const existingSaveTool = agent.tools.find((t) => t.name === 'saveCrmLead');
+  if (!existingSaveTool) {
+    return { ...agent, tools: [...agent.tools, freshSaveTool] };
+  }
+  const hasEnrichedFields = existingSaveTool.parameters.some(
+    (p) => p.name === 'eventType' || p.name === 'quantity'
+  );
+  if (hasEnrichedFields) return agent;
+  return {
+    ...agent,
+    tools: agent.tools.map((t) =>
+      t.name === 'saveCrmLead'
+        ? { ...freshSaveTool, enabled: t.enabled }
+        : t
+    ),
+  };
+}
+
+function loadStoredAgents(): VoiceAgent[] {
+  try {
+    const raw = localStorage.getItem(AGENTS_STORAGE_KEY);
+    if (!raw) return STARTER_AGENTS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const upgraded = (parsed as VoiceAgent[]).map(upgradePriyaSaveLeadTool);
+      const hasPriya = upgraded.some((a) => a?.id === PRIYA_AGENT.id);
+      return hasPriya ? upgraded : [PRIYA_AGENT, ...upgraded];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return STARTER_AGENTS;
+}
+
+function loadStoredHistory(): CallSessionRecord[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadStoredPricing(): PricingConfig {
+  try {
+    const raw = localStorage.getItem(PRICING_STORAGE_KEY);
+    if (!raw) return DEFAULT_PRICING_CONFIG;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        usdToInr:
+          typeof parsed.usdToInr === 'number' && parsed.usdToInr > 0
+            ? parsed.usdToInr
+            : DEFAULT_PRICING_CONFIG.usdToInr,
+        textInputPer1MUsd:
+          typeof parsed.textInputPer1MUsd === 'number' &&
+          parsed.textInputPer1MUsd >= 0
+            ? parsed.textInputPer1MUsd
+            : DEFAULT_PRICING_CONFIG.textInputPer1MUsd,
+        audioInputPer1MUsd:
+          typeof parsed.audioInputPer1MUsd === 'number' &&
+          parsed.audioInputPer1MUsd >= 0
+            ? parsed.audioInputPer1MUsd
+            : DEFAULT_PRICING_CONFIG.audioInputPer1MUsd,
+        textOutputPer1MUsd:
+          typeof parsed.textOutputPer1MUsd === 'number' &&
+          parsed.textOutputPer1MUsd >= 0
+            ? parsed.textOutputPer1MUsd
+            : DEFAULT_PRICING_CONFIG.textOutputPer1MUsd,
+        audioOutputPer1MUsd:
+          typeof parsed.audioOutputPer1MUsd === 'number' &&
+          parsed.audioOutputPer1MUsd >= 0
+            ? parsed.audioOutputPer1MUsd
+            : DEFAULT_PRICING_CONFIG.audioOutputPer1MUsd,
+        telecmiPerMinInr:
+          typeof parsed.telecmiPerMinInr === 'number' &&
+          parsed.telecmiPerMinInr >= 0
+            ? parsed.telecmiPerMinInr
+            : DEFAULT_PRICING_CONFIG.telecmiPerMinInr,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_PRICING_CONFIG;
+}
+
+export default function App() {
+  const [agents, setAgents] = useState<VoiceAgent[]>(loadStoredAgents);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(PRIYA_AGENT.id);
+  const [history, setHistory] = useState<CallSessionRecord[]>(loadStoredHistory);
+  const [serverCalls, setServerCalls] = useState<CallSessionRecord[]>([]);
+  const [isRefreshingCalls, setIsRefreshingCalls] = useState(false);
+  const [leads, setLeads] = useState<CustomerLead[]>([]);
+  const [leadSyncConfig, setLeadSyncConfig] = useState<LeadSyncConfig>(
+    DEFAULT_LEAD_SYNC_CONFIG
+  );
+  const [isRefreshingLeads, setIsRefreshingLeads] = useState(false);
+  const [pricing, setPricing] = useState<PricingConfig>(loadStoredPricing);
+  const [activeView, setActiveView] = useState<WorkspaceView>('operations');
+  const [liveConcurrentCount, setLiveConcurrentCount] = useState(0);
+  const [focusedCallId, setFocusedCallId] = useState<string | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'configure' | 'stage'>('configure');
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [latestCapturedLead, setLatestCapturedLead] = useState<CustomerLead | null>(
+    null
+  );
+  const [latestCompletedCall, setLatestCompletedCall] =
+    useState<CallSessionRecord | null>(null);
+
+  const selectedAgent =
+    agents.find((a) => a.id === selectedAgentId) ?? agents[0];
+
+  const fetchServerCalls = useCallback(async () => {
+    setIsRefreshingCalls(true);
+    try {
+      const res = await fetch('/api/calls');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.calls)) {
+          setServerCalls(data.calls as CallSessionRecord[]);
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setIsRefreshingCalls(false);
+    }
+  }, []);
+
+  const fetchLeads = useCallback(async () => {
+    setIsRefreshingLeads(true);
+    try {
+      const res = await fetch('/api/leads');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.leads)) {
+          setLeads(data.leads as CustomerLead[]);
+        }
+        if (data.syncConfig && typeof data.syncConfig === 'object') {
+          setLeadSyncConfig(data.syncConfig as LeadSyncConfig);
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setIsRefreshingLeads(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchServerCalls();
+    void fetchLeads();
+  }, [fetchLeads, fetchServerCalls]);
+
+  // Merge server-stored recorded calls (with WAV audio + AI overview) with any legacy local-only calls
+  const allRecordedCalls = (() => {
+    const map = new Map<string, CallSessionRecord>();
+    for (const localCall of history) {
+      map.set(localCall.id, localCall);
+    }
+    for (const remoteCall of serverCalls) {
+      map.set(remoteCall.id, remoteCall);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+    );
+  })();
+
+  const hasPendingOverviews = allRecordedCalls.some(
+    (c) => c.overviewStatus === 'pending'
+  );
+
+  // Auto-poll while any newly finished call is still generating its AI overview
+  useEffect(() => {
+    if (!hasPendingOverviews && activeView !== 'history' && activeView !== 'billing') {
+      return;
+    }
+    const intervalMs = hasPendingOverviews ? 3000 : 12000;
+    const timer = window.setInterval(() => {
+      void fetchServerCalls();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [activeView, fetchServerCalls, hasPendingOverviews]);
+
+  useEffect(() => {
+    if (activeView === 'history' || activeView === 'billing') {
+      void fetchServerCalls();
+    } else if (activeView === 'leads') {
+      void fetchLeads();
+    }
+  }, [activeView, fetchLeads, fetchServerCalls]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(AGENTS_STORAGE_KEY, JSON.stringify(agents));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [agents]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [history]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PRICING_STORAGE_KEY, JSON.stringify(pricing));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [pricing]);
+
+  const handleSessionComplete = useCallback(
+    (record: CallSessionRecord) => {
+      setLatestCompletedCall(record);
+      setHistory((prev) => {
+        const filtered = prev.filter((item) => item.id !== record.id);
+        return [record, ...filtered].slice(0, 50);
+      });
+      // Give the server a brief moment to finalize the WAV file and kick off overview generation
+      window.setTimeout(() => {
+        void fetchServerCalls();
+        void fetchLeads();
+      }, 600);
+    },
+    [fetchLeads, fetchServerCalls]
+  );
+
+  const handleLeadCaptured = useCallback((captured: CustomerLead) => {
+    setLatestCapturedLead(captured);
+    setLeads((prev) => {
+      const exists = prev.some((l) => l.id === captured.id);
+      return exists
+        ? prev.map((l) => (l.id === captured.id ? captured : l))
+        : [captured, ...prev];
+    });
+    // Refresh shortly after to reflect background webhook sync completion
+    window.setTimeout(() => {
+      void fetchLeads();
+    }, 1500);
+  }, [fetchLeads]);
+
+  const handleAnalyzeCall = useCallback(
+    async (callId: string, options?: { retranscribe?: boolean }) => {
+      const res = await fetch(`/api/calls/${encodeURIComponent(callId)}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retranscribe: Boolean(options?.retranscribe) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not analyze call recording.');
+      }
+      if (data.call) {
+        setServerCalls((prev) => {
+          const exists = prev.some((c) => c.id === callId);
+          return exists
+            ? prev.map((c) => (c.id === callId ? data.call : c))
+            : [data.call, ...prev];
+        });
+      }
+    },
+    []
+  );
+
+  const handleDeleteCall = useCallback(async (callId: string) => {
+    setHistory((prev) => prev.filter((s) => s.id !== callId));
+    setServerCalls((prev) => prev.filter((s) => s.id !== callId));
+    try {
+      await fetch(`/api/calls/${encodeURIComponent(callId)}`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // ignore network error
+    }
+  }, []);
+
+  const handleOpenRecording = useCallback((callId: string) => {
+    setFocusedCallId(callId);
+    setActiveView('history');
+    void fetchServerCalls();
+  }, [fetchServerCalls]);
+
+  const liveSession = useLiveVoiceSession({
+    onSessionComplete: handleSessionComplete,
+    onLeadCaptured: handleLeadCaptured,
+  });
+
+  const isCallActive =
+    liveSession.connectionState === 'live' ||
+    liveSession.connectionState === 'connecting';
+
+  const handleUpdateAgent = (updated: VoiceAgent) => {
+    setAgents((prev) =>
+      prev.map((a) => (a.id === updated.id ? updated : a))
+    );
+    void fetch('/api/sip/sync-agent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: updated }),
+    }).catch(() => undefined);
+  };
+
+  const handleCreateAgent = () => {
+    const count = agents.length + 1;
+    const newAgent: VoiceAgent = {
+      id: `agent-${Date.now()}`,
+      name: `Agent ${count}`,
+      role: 'Custom Voice Assistant',
+      voice: 'Zephyr',
+      model: 'gemini-3.8-live',
+      thinkingLevel: 'MEDIUM',
+      openingGreeting:
+        'Hello! Thanks for calling. How can I help you today?',
+      systemInstruction:
+        'You are a helpful, articulate voice assistant. Speak naturally in short, clear sentences without reading out formatting or symbols. Listen carefully and help the caller accomplish their goal.',
+      knowledgeNotes: '',
+      behavior: {
+        conciseResponses: true,
+        askClarifyingQuestions: true,
+        confirmBeforeActions: true,
+        speakFirstOnConnect: true,
+      },
+      tools: [],
+      updatedAt: new Date().toISOString(),
+    };
+    setAgents((prev) => [newAgent, ...prev]);
+    setSelectedAgentId(newAgent.id);
+    setActiveView('studio');
+    setMobilePane('configure');
+  };
+
+  const handleDuplicateAgent = () => {
+    if (!selectedAgent) return;
+    const copy: VoiceAgent = {
+      ...selectedAgent,
+      id: `agent-${Date.now()}`,
+      name: `${selectedAgent.name} Copy`,
+      updatedAt: new Date().toISOString(),
+    };
+    setAgents((prev) => [copy, ...prev]);
+    setSelectedAgentId(copy.id);
+  };
+
+  const handleDeleteAgent = () => {
+    if (agents.length <= 1 || !selectedAgent) return;
+    const remaining = agents.filter((a) => a.id !== selectedAgent.id);
+    setAgents(remaining);
+    setSelectedAgentId(remaining[0].id);
+  };
+
+  const handleBindTelecmiAgent = useCallback(async (agentToBind: VoiceAgent) => {
+    await fetch('/api/telecmi/active-agent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: agentToBind }),
+    });
+  }, []);
+
+  const handleManualSaveConfirm = () => {
+    try {
+      localStorage.setItem(AGENTS_STORAGE_KEY, JSON.stringify(agents));
+      if (selectedAgent) {
+        void handleBindTelecmiAgent(selectedAgent);
+      }
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handlePrimaryCallAction = () => {
+    if (isCallActive) {
+      liveSession.endCall();
+      return;
+    }
+    setActiveView('studio');
+    setMobilePane('stage');
+    if (selectedAgent) {
+      void liveSession.startCall(selectedAgent);
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex bg-[#F8F9FA] text-[#0F172A]">
+      {/* Sidebar navigation */}
+      <Sidebar
+        agents={agents}
+        selectedAgentId={selectedAgent.id}
+        activeView={activeView}
+        leadsCount={leads.length}
+        historyCount={allRecordedCalls.length}
+        liveConcurrentCount={Math.max(
+          liveConcurrentCount,
+          isCallActive ? 1 : 0
+        )}
+        isCallActive={isCallActive}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+        onSelectAgent={(id) => {
+          setSelectedAgentId(id);
+          liveSession.clearTranscript();
+        }}
+        onCreateAgent={handleCreateAgent}
+        onChangeView={setActiveView}
+      />
+
+      {/* Main studio column */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Top Bar Contract: Contextual Breadcrumb + Primary Actions */}
+        <header className="h-16 px-4 sm:px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden p-2 -ml-2 rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100 shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-500 whitespace-nowrap shrink-0">
+                {activeView === 'operations'
+                  ? 'Operations'
+                  : activeView === 'leads'
+                  ? 'CRM'
+                  : activeView === 'studio'
+                  ? 'Agents'
+                  : activeView === 'telecmi' || activeView === 'sip_trunk'
+                  ? 'Telephony'
+                  : activeView === 'billing'
+                  ? 'Billing'
+                  : 'Workspace'}
+              </span>
+              <span aria-hidden="true" className="text-slate-300 shrink-0">
+                /
+              </span>
+              <h1 className="font-semibold text-slate-900 truncate">
+                {activeView === 'operations'
+                  ? 'Live Operations'
+                  : activeView === 'leads'
+                  ? 'Leads & Enquiries'
+                  : activeView === 'studio'
+                  ? selectedAgent.name
+                  : activeView === 'telecmi'
+                  ? 'TeleCMI Phone'
+                  : activeView === 'sip_trunk'
+                  ? 'SIP Trunk'
+                  : activeView === 'billing'
+                  ? 'Usage & Charges (INR)'
+                  : 'Call Recordings'}
+              </h1>
+              {activeView === 'studio' && (
+                <span className="hidden md:inline text-xs text-slate-400 truncate ml-1">
+                  · {selectedAgent.voice}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {activeView === 'studio' && (
+              <button
+                type="button"
+                onClick={handleManualSaveConfirm}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+              >
+                {savedNotice ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                    Saved
+                  </>
+                ) : (
+                  'Save Agent'
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handlePrimaryCallAction}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                isCallActive
+                  ? 'bg-[#DC2626] text-white hover:bg-[#B91C1C] focus-visible:outline-[#DC2626]'
+                  : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8] focus-visible:outline-[#2563EB]'
+              }`}
+            >
+              {isCallActive ? (
+                <>
+                  <PhoneOff className="w-3.5 h-3.5 shrink-0" />
+                  End Call
+                </>
+              ) : (
+                <>
+                  <Phone className="w-3.5 h-3.5 shrink-0" />
+                  Test Live Call
+                </>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile pane switcher when in Studio view */}
+        {activeView === 'studio' && (
+          <div className="xl:hidden px-4 py-2 bg-white border-b border-slate-200 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setMobilePane('configure')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                mobilePane === 'configure'
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Configure Agent
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('stage')}
+              className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                mobilePane === 'stage'
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Live Voice Test
+            </button>
+          </div>
+        )}
+
+        {/* Main workspace viewport */}
+        {activeView === 'operations' ? (
+          <LiveOperationsView
+            agents={agents}
+            recordedCalls={allRecordedCalls}
+            pricing={pricing}
+            onStartQuickCall={(agentId) => {
+              const target =
+                (agentId ? agents.find((a) => a.id === agentId) : selectedAgent) ??
+                selectedAgent;
+              if (target) {
+                setSelectedAgentId(target.id);
+                setActiveView('studio');
+                setMobilePane('stage');
+                void liveSession.startCall(target);
+              }
+            }}
+            onOpenTelecmi={() => setActiveView('telecmi')}
+            onOpenBilling={() => setActiveView('billing')}
+            onOpenRecording={handleOpenRecording}
+            onSelectAgentInStudio={(agentId) => {
+              setSelectedAgentId(agentId);
+              setActiveView('studio');
+            }}
+            onActiveCallCountChange={setLiveConcurrentCount}
+          />
+        ) : activeView === 'leads' ? (
+          <LeadsEnquiriesView
+            leads={leads}
+            syncConfig={leadSyncConfig}
+            isLoading={isRefreshingLeads}
+            onRefresh={() => void fetchLeads()}
+            onLeadsChange={setLeads}
+            onSyncConfigChange={setLeadSyncConfig}
+            onOpenRecording={handleOpenRecording}
+            onOpenStudio={() => {
+              setActiveView('studio');
+              setMobilePane('stage');
+            }}
+          />
+        ) : activeView === 'studio' ? (
+          <main className="flex-1 flex min-h-0 overflow-hidden">
+            {/* Left/Center Agent Builder */}
+            <div
+              className={`flex-1 min-w-0 h-full overflow-hidden ${
+                mobilePane === 'configure' ? 'block' : 'hidden xl:block'
+              }`}
+            >
+              <AgentBuilderPanel
+                agent={selectedAgent}
+                isCallActive={isCallActive}
+                canDelete={agents.length > 1}
+                latestCapturedLead={latestCapturedLead}
+                latestCompletedCall={latestCompletedCall}
+                onDismissLeadEvent={() => setLatestCapturedLead(null)}
+                onDismissCallEvent={() => setLatestCompletedCall(null)}
+                onLeadsMutated={() => void fetchLeads()}
+                onChange={handleUpdateAgent}
+                onDuplicate={handleDuplicateAgent}
+                onDelete={handleDeleteAgent}
+              />
+            </div>
+
+            {/* Right Live Voice Test Stage */}
+            <div
+              className={`w-full xl:w-[430px] 2xl:w-[470px] shrink-0 h-full overflow-hidden ${
+                mobilePane === 'stage' ? 'block' : 'hidden xl:block'
+              }`}
+            >
+              <LiveVoiceStage
+                agent={selectedAgent}
+                connectionState={liveSession.connectionState}
+                activityState={liveSession.activityState}
+                isMuted={liveSession.isMuted}
+                durationSeconds={liveSession.durationSeconds}
+                liveUsage={liveSession.liveUsage}
+                pricing={pricing}
+                transcript={liveSession.transcript}
+                errorMessage={liveSession.errorMessage}
+                lastRecordedCall={allRecordedCalls[0] ?? null}
+                inputAnalyserRef={liveSession.inputAnalyserRef}
+                outputAnalyserRef={liveSession.outputAnalyserRef}
+                onStartCall={(mode) => void liveSession.startCall(selectedAgent, mode)}
+                onEndCall={liveSession.endCall}
+                onToggleMute={liveSession.toggleMute}
+                onSendText={liveSession.sendTextMessage}
+                onClearTranscript={liveSession.clearTranscript}
+                onOpenRecording={handleOpenRecording}
+              />
+            </div>
+          </main>
+        ) : activeView === 'telecmi' ? (
+          <TelecmiPhonePanel
+            agents={agents}
+            selectedAgent={selectedAgent}
+            pricing={pricing}
+            onBindAgent={handleBindTelecmiAgent}
+          />
+        ) : activeView === 'sip_trunk' ? (
+          <SipTrunkPanel
+            agents={agents}
+            selectedAgent={selectedAgent}
+          />
+        ) : activeView === 'billing' ? (
+          <UsageBillingView
+            webSessions={allRecordedCalls}
+            pricing={pricing}
+            onChangePricing={setPricing}
+            onOpenStudio={() => setActiveView('studio')}
+            onOpenRecording={handleOpenRecording}
+          />
+        ) : (
+          <SessionHistoryView
+            key={focusedCallId ?? 'all-recordings'}
+            sessions={allRecordedCalls}
+            pricing={pricing}
+            initialSelectedId={focusedCallId}
+            isRefreshing={isRefreshingCalls}
+            onRefresh={() => void fetchServerCalls()}
+            onAnalyzeCall={handleAnalyzeCall}
+            onDeleteSession={(id) => void handleDeleteCall(id)}
+            onOpenStudio={() => setActiveView('studio')}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
