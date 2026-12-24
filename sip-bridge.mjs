@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import net from 'node:net';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
@@ -8,10 +10,13 @@ const execFileAsync = promisify(execFile);
 
 const AUDIOSOCKET_HOST = process.env.AUDIOSOCKET_HOST || '127.0.0.1';
 const AUDIOSOCKET_PORT = Number(process.env.AUDIOSOCKET_PORT) || 9092;
+const CONTROL_HOST = '127.0.0.1';
+const CONTROL_PORT = Number(process.env.SIP_BRIDGE_CONTROL_PORT) || 9093;
 const CADENCE_HTTP_URL = (process.env.CADENCE_HTTP_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
 const CADENCE_WS_URL = CADENCE_HTTP_URL.replace(/^http/i, 'ws') + '/ws/sip-bridge';
 const SIP_BRIDGE_TOKEN = (process.env.SIP_BRIDGE_TOKEN || '').trim();
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const OUTBOUND_PENDING_TTL_MS = 60_000;
 
 // AudioSocket frame types (RFC/Asterisk app_audiosocket)
 const AS_TYPE_TERMINATE = 0x00;
@@ -20,6 +25,32 @@ const AS_TYPE_AUDIO = 0x10;
 const AS_TYPE_ERROR = 0xff;
 
 let activeChannels = 0;
+const pendingOutboundCalls = [];
+
+function timingSafeMatch(expected, provided) {
+  const a = Buffer.from(String(expected));
+  const b = Buffer.from(String(provided));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyControlAuth(req) {
+  if (!SIP_BRIDGE_TOKEN) return true;
+  const headerToken =
+    typeof req.headers['x-sip-bridge-token'] === 'string'
+      ? req.headers['x-sip-bridge-token'].trim()
+      : '';
+  if (!headerToken) return false;
+  return timingSafeMatch(SIP_BRIDGE_TOKEN, headerToken);
+}
+
+function claimPendingOutboundCall() {
+  const now = Date.now();
+  while (pendingOutboundCalls.length > 0 && pendingOutboundCalls[0].expiresAt < now) {
+    pendingOutboundCalls.shift();
+  }
+  return pendingOutboundCalls.shift() || null;
+}
 
 function formatUuid(bytes16) {
   const hex = bytes16.toString('hex');
@@ -55,16 +86,32 @@ async function checkAsteriskRegistration() {
         lastError: 'Asterisk PJSIP registration is Rejected. Check /etc/asterisk/pjsip.conf.',
       };
     }
+    // IP-peered / Register-OFF mode (e.g. bom.piopiy.com) has no registration objects; verify contact reachability
+    if (/No objects found/i.test(stdout)) {
+      const { stdout: contactsOut } = await execFileAsync('asterisk', ['-rx', 'pjsip show contacts'], {
+        timeout: 4000,
+      });
+      if (/\bAvail\b/i.test(contactsOut)) {
+        return { registrationState: 'registered', lastSipResponseCode: 200, lastError: null };
+      }
+      if (/\bUnavail\b/i.test(contactsOut)) {
+        return {
+          registrationState: 'failed',
+          lastSipResponseCode: null,
+          lastError: 'SIP trunk contact is Unavail. Check /etc/asterisk/pjsip.conf and firewall.',
+        };
+      }
+    }
     return {
       registrationState: 'registering',
       lastSipResponseCode: null,
-      lastError: 'Waiting for Asterisk PJSIP registration with TeleCMI PIOPIY.',
+      lastError: 'Waiting for Asterisk PJSIP registration or peer contact reachability.',
     };
   } catch (err) {
     return {
       registrationState: 'failed',
       lastSipResponseCode: null,
-      lastError: `Unable to query Asterisk registration: ${err instanceof Error ? err.message : 'error'}`,
+      lastError: `Unable to query Asterisk status: ${err instanceof Error ? err.message : 'error'}`,
     };
   }
 }
@@ -114,10 +161,22 @@ const server = net.createServer((socket) => {
   };
 
   const openBridgeWs = (uuid) => {
+    const pendingOutbound = claimPendingOutboundCall();
     const url = new URL(CADENCE_WS_URL);
     url.searchParams.set('codec', 'pcm8');
-    url.searchParams.set('direction', 'inbound');
-    url.searchParams.set('callId', uuid);
+    if (pendingOutbound) {
+      url.searchParams.set('direction', 'outbound');
+      url.searchParams.set('callId', pendingOutbound.callId);
+      if (pendingOutbound.to) {
+        url.searchParams.set('to', pendingOutbound.to);
+      }
+      if (pendingOutbound.fromDid) {
+        url.searchParams.set('did', pendingOutbound.fromDid);
+      }
+    } else {
+      url.searchParams.set('direction', 'inbound');
+      url.searchParams.set('callId', uuid);
+    }
     const headers = {};
     if (SIP_BRIDGE_TOKEN) {
       headers['X-SIP-Bridge-Token'] = SIP_BRIDGE_TOKEN;
@@ -125,7 +184,9 @@ const server = net.createServer((socket) => {
 
     ws = new WebSocket(url.toString(), { headers });
     ws.on('open', () => {
-      console.log(`[sip-bridge] Connected AudioSocket ${uuid} -> Cadence /ws/sip-bridge`);
+      console.log(
+        `[sip-bridge] Connected AudioSocket ${uuid} (${pendingOutbound ? `outbound:${pendingOutbound.callId}` : 'inbound'}) -> Cadence /ws/sip-bridge`
+      );
     });
     ws.on('message', (data, isBinary) => {
       if (closed || !isBinary || socket.destroyed) return;
@@ -181,6 +242,73 @@ const server = net.createServer((socket) => {
   });
 });
 
+// Loopback-only HTTP control server for one-click outbound dialing from Cadence dashboard
+const controlServer = http.createServer((req, res) => {
+  const respondJson = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  if (req.method !== 'POST' || req.url !== '/originate') {
+    return respondJson(404, { error: 'Not found.' });
+  }
+  if (!verifyControlAuth(req)) {
+    return respondJson(401, { error: 'Unauthorized SIP bridge token.' });
+  }
+
+  let rawBody = '';
+  req.on('data', (chunk) => {
+    rawBody += chunk;
+    if (rawBody.length > 16_384) {
+      req.destroy();
+    }
+  });
+  req.on('end', async () => {
+    try {
+      const parsed = JSON.parse(rawBody || '{}');
+      const to = String(parsed.to ?? '').replace(/[^\d]/g, '');
+      const fromDid = String(parsed.fromDid ?? '').replace(/[^\d]/g, '');
+      const callId =
+        typeof parsed.callId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(parsed.callId)
+          ? parsed.callId
+          : `sip_out_${Date.now()}`;
+
+      if (!/^\d{7,15}$/.test(to)) {
+        return respondJson(400, { error: 'Destination number must be 7-15 digits with country code.' });
+      }
+      if (fromDid && !/^\d{7,15}$/.test(fromDid)) {
+        return respondJson(400, { error: 'Caller ID must be 7-15 digits.' });
+      }
+
+      pendingOutboundCalls.push({
+        callId,
+        to,
+        fromDid,
+        expiresAt: Date.now() + OUTBOUND_PENDING_TTL_MS,
+      });
+
+      const cliCommand = `channel originate Local/${to}@to-piopiy extension s@piopiy-ai`;
+      const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', cliCommand], {
+        timeout: 6000,
+      });
+      console.log(`[sip-bridge] Originated outbound ${callId} -> ${to}`);
+      return respondJson(200, {
+        ok: true,
+        callId,
+        to,
+        fromDid,
+        asterisk: (stdout || stderr || '').trim().slice(0, 200),
+      });
+    } catch (err) {
+      pendingOutboundCalls.pop();
+      console.error('[sip-bridge] Originate failed:', err instanceof Error ? err.message : err);
+      return respondJson(502, {
+        error: `Asterisk originate failed: ${err instanceof Error ? err.message : 'unknown error'}`,
+      });
+    }
+  });
+});
+
 server.listen(AUDIOSOCKET_PORT, AUDIOSOCKET_HOST, () => {
   console.log(
     `[sip-bridge] Listening for Asterisk AudioSocket on ${AUDIOSOCKET_HOST}:${AUDIOSOCKET_PORT} -> ${CADENCE_WS_URL}`
@@ -189,4 +317,10 @@ server.listen(AUDIOSOCKET_PORT, AUDIOSOCKET_HOST, () => {
   setInterval(() => {
     void sendHeartbeat();
   }, HEARTBEAT_INTERVAL_MS);
+});
+
+controlServer.listen(CONTROL_PORT, CONTROL_HOST, () => {
+  console.log(
+    `[sip-bridge] Control API listening locally on http://${CONTROL_HOST}:${CONTROL_PORT}/originate`
+  );
 });

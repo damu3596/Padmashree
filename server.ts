@@ -1554,6 +1554,130 @@ async function startServer() {
     }
   });
 
+  // 1g. TeleCMI pipecat-piopiy v3 Voice Agent Worker APIs
+  app.get('/api/piopiy/agent/status', (_req, res) => {
+    const agentId = (process.env.PIOPIY_AGENT_ID || '').trim();
+    const token = (process.env.PIOPIY_TOKEN || '').trim();
+    const callerIdDigits = sanitizePhoneDigits(
+      process.env.PIOPIY_CALLER_ID || process.env.TELECMI_PHONE_NUMBER || ''
+    );
+    return res.json({
+      configured: Boolean(agentId && token),
+      hasAgentId: Boolean(agentId),
+      hasToken: Boolean(token),
+      hasCallerId: Boolean(callerIdDigits),
+      callerIdDisplay: callerIdDigits ? `+${callerIdDigits}` : null,
+      endpoint: 'https://rest.piopiy.com/v3/voice/agent/call',
+    });
+  });
+
+  app.get('/api/piopiy/worker/config', (req, res) => {
+    if (!verifySipBridgeAuth(req)) {
+      return res.status(401).json({ error: 'Unauthorized worker token.' });
+    }
+    return res.json({
+      id: boundTelecmiAgent.id,
+      name: boundTelecmiAgent.name,
+      role: boundTelecmiAgent.role,
+      voice: boundTelecmiAgent.voice,
+      systemPrompt: boundTelecmiAgent.systemInstruction,
+      greeting: boundTelecmiAgent.openingGreeting,
+      outboundGreeting: boundTelecmiAgent.outboundGreeting || '',
+    });
+  });
+
+  app.post('/api/piopiy/agent/call', async (req, res) => {
+    const agentId = (process.env.PIOPIY_AGENT_ID || '').trim();
+    const token = (process.env.PIOPIY_TOKEN || '').trim();
+    if (!agentId || !token) {
+      return res.status(400).json({
+        error: 'Configure PIOPIY_AGENT_ID and PIOPIY_TOKEN in your server .env before dialing.',
+      });
+    }
+
+    const toDigits = sanitizePhoneDigits(req.body?.toNumber ?? req.body?.to);
+    if (toDigits.length < 7 || toDigits.length > 15) {
+      return res.status(400).json({
+        error: 'Enter a valid destination phone number with country code (e.g. 916380778921).',
+      });
+    }
+
+    const callerIdDigits = sanitizePhoneDigits(
+      req.body?.callerId ??
+        process.env.PIOPIY_CALLER_ID ??
+        process.env.TELECMI_PHONE_NUMBER ??
+        ''
+    );
+    if (callerIdDigits.length < 7 || callerIdDigits.length > 15) {
+      return res.status(400).json({
+        error: 'Enter a valid Caller ID number with country code (e.g. 917948568581).',
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const upstreamRes = await fetch('https://rest.piopiy.com/v3/voice/agent/call', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          caller_id: callerIdDigits,
+          to_number: toDigits,
+          agent_id: agentId,
+        }),
+      });
+      const upstreamJson = (await upstreamRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!upstreamRes.ok) {
+        const msg =
+          (typeof upstreamJson.message === 'string' && upstreamJson.message) ||
+          (typeof upstreamJson.error === 'string' && upstreamJson.error) ||
+          `PIOPIY Agent API returned HTTP ${upstreamRes.status}.`;
+        return res.status(502).json({ error: msg });
+      }
+
+      const callId =
+        (typeof upstreamJson.call_id === 'string' && upstreamJson.call_id) ||
+        (typeof upstreamJson.request_id === 'string' && upstreamJson.request_id) ||
+        `piopiy_${Date.now()}`;
+
+      recordTelecmiCallLog({
+        id: `piopiy-${Date.now()}`,
+        callId,
+        direction: 'outbound',
+        from: callerIdDigits,
+        to: toDigits,
+        agentName: boundTelecmiAgent.name,
+        voice: boundTelecmiAgent.voice,
+        status: 'ringing',
+        startedAt: new Date().toISOString(),
+        durationSeconds: 0,
+        sampleRate: 16000,
+        transcript: [],
+      });
+
+      return res.json({
+        ok: true,
+        callId,
+        callerId: callerIdDigits,
+        toNumber: toDigits,
+        agentId,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        error:
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Timed out reaching TeleCMI PIOPIY Agent API.'
+            : formatApiError(err),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   // 2. AI Voice Agent Persona Generator (Gemini 4 Hydrogen)
   app.post('/api/agents/generate', async (req, res) => {
     try {
@@ -3396,13 +3520,6 @@ async function startServer() {
 
   app.post('/api/sip/outbound', async (req, res) => {
     const gatewayWebhookUrl = process.env.SIP_GATEWAY_WEBHOOK_URL?.trim();
-    if (!gatewayWebhookUrl) {
-      return res.status(400).json({
-        error:
-          'Outbound SIP dialing requires SIP_GATEWAY_WEBHOOK_URL (your SIP gateway HTTPS webhook) configured in Settings -> Secrets.',
-      });
-    }
-
     const body = (req.body ?? {}) as {
       to?: unknown;
       fromDid?: unknown;
@@ -3429,6 +3546,72 @@ async function startServer() {
       });
     }
 
+    const sanitizedAgent = sanitizeIncomingAgent(body.agent);
+    const callToken = `sip_out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    if (sanitizedAgent) {
+      pendingOutboundAgents.set(callToken, {
+        agent: sanitizedAgent,
+        createdAt: Date.now(),
+      });
+    }
+
+    const bridgeToken = process.env.SIP_BRIDGE_TOKEN?.trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (bridgeToken) {
+      headers['X-SIP-Bridge-Token'] = bridgeToken;
+    }
+
+    // Prefer external SIP_GATEWAY_WEBHOOK_URL when configured; otherwise dispatch via local Asterisk sip-bridge
+    if (!gatewayWebhookUrl) {
+      const gatewayHealth = getSipGatewayHealth();
+      if (!gatewayHealth.online || gatewayHealth.gatewayType !== 'asterisk') {
+        return res.status(400).json({
+          error:
+            'No SIP gateway connected. Ensure sip-bridge is running on this server, or configure SIP_GATEWAY_WEBHOOK_URL in .env.',
+        });
+      }
+      const controlPort = Number(process.env.SIP_BRIDGE_CONTROL_PORT) || 9093;
+      const localOriginateUrl = `http://127.0.0.1:${controlPort}/originate`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8_000);
+      try {
+        const localRes = await fetch(localOriginateUrl, {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            callId: callToken,
+            fromDid,
+            to: destDigits,
+          }),
+        });
+        const localJson = (await localRes.json().catch(() => ({}))) as { error?: string };
+        if (!localRes.ok) {
+          return res.status(502).json({
+            error: localJson.error || `Local Asterisk bridge returned HTTP ${localRes.status}.`,
+          });
+        }
+        return res.json({
+          ok: true,
+          callId: callToken,
+          fromDid,
+          to: destDigits,
+          message: 'Outbound call dispatched via your local Asterisk SIP Bridge.',
+        });
+      } catch (err) {
+        return res.status(502).json({
+          error:
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Timed out reaching local Asterisk SIP bridge.'
+              : `Could not reach local Asterisk SIP bridge on 127.0.0.1:${controlPort}. Restart sip-bridge and try again.`,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     let safeGatewayUrl: URL;
     try {
       safeGatewayUrl = await validateSafeWebhookUrl(gatewayWebhookUrl);
@@ -3440,15 +3623,6 @@ async function startServer() {
       });
     }
 
-    const sanitizedAgent = sanitizeIncomingAgent(body.agent);
-    const callToken = `sip_out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    if (sanitizedAgent) {
-      pendingOutboundAgents.set(callToken, {
-        agent: sanitizedAgent,
-        createdAt: Date.now(),
-      });
-    }
-
     const publicBaseUrl = resolvePublicBaseUrl(req);
     const wsBase = publicBaseUrl.replace(/^http/, 'ws');
     const bridgeStreamUrl = `${wsBase}/ws/sip-bridge?direction=outbound&did=${encodeURIComponent(
@@ -3456,14 +3630,6 @@ async function startServer() {
     )}&to=${encodeURIComponent(destDigits)}&codec=${encodeURIComponent(
       trunk.preferredCodec
     )}&callId=${encodeURIComponent(callToken)}`;
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    const bridgeToken = process.env.SIP_BRIDGE_TOKEN?.trim();
-    if (bridgeToken) {
-      headers['X-SIP-Bridge-Token'] = bridgeToken;
-    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);

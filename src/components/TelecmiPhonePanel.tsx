@@ -24,6 +24,7 @@ import {
   VoiceAgent,
 } from '../types/agent';
 import { AgentAvatar } from './AgentAvatar';
+import { PiopiyPipecatCard } from './PiopiyPipecatCard';
 
 interface TelecmiPhonePanelProps {
   agents: VoiceAgent[];
@@ -204,6 +205,8 @@ export function TelecmiPhonePanel({
             <span>{statusError}</span>
           </div>
         )}
+
+        <PiopiyPipecatCard />
 
         {/* Main 2-column studio layout */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">

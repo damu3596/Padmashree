@@ -1688,15 +1688,20 @@ exten => _X.,1,NoOp(PIOPIY inbound DID \${EXTEN} from \${CALLERID(num)})
               </div>
 
               <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
-                Gateway Webhook:{' '}
+                Outbound Route:{' '}
                 <strong
                   className={
-                    status?.hasOutboundGatewayUrl ? 'text-emerald-700' : 'text-amber-700'
+                    status?.hasOutboundGatewayUrl ||
+                    (status?.gateway?.online && status?.gateway?.gatewayType === 'asterisk')
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
                   }
                 >
                   {status?.hasOutboundGatewayUrl
                     ? 'SIP_GATEWAY_WEBHOOK_URL ready'
-                    : 'Set SIP_GATEWAY_WEBHOOK_URL in Secrets'}
+                    : status?.gateway?.online && status?.gateway?.gatewayType === 'asterisk'
+                    ? 'Local Asterisk SIP Bridge ready'
+                    : 'Start sip-bridge or set SIP_GATEWAY_WEBHOOK_URL'}
                 </strong>
               </div>
             </div>
