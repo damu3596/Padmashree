@@ -61,6 +61,11 @@ import {
   validateSafeWebhookUrl,
 } from './server/leadSync';
 import {
+  executeExternalToolWebhook,
+  sanitizeAgentTools,
+  sanitizeToolWebhookConfig,
+} from './server/toolWebhook';
+import {
   deleteAgentWorkflow,
   getAgentRunLogs,
   getAgentWorkflows,
@@ -319,6 +324,7 @@ interface ToolExecutionContext {
   callerPhone?: string;
   agentId: string;
   agentName: string;
+  agentTools?: AgentTool[];
   googleAccessToken?: string | null;
 }
 
@@ -913,6 +919,47 @@ async function executeAgentTool(
       };
     }
     default: {
+      const configuredTool = ctx.agentTools?.find(
+        (t) => t.name === name && t.enabled && t.webhook?.url
+      );
+      if (configuredTool?.webhook?.url) {
+        const apiResult = await executeExternalToolWebhook(configuredTool.webhook, args);
+        if (!apiResult.ok) {
+          const isReview = apiResult.statusCode === 422 && apiResult.data !== undefined;
+          return {
+            capturedLead: null,
+            result: {
+              status: apiResult.authRequired
+                ? 'auth_required'
+                : isReview
+                ? 'review'
+                : 'error',
+              tool: name,
+              statusCode: apiResult.statusCode,
+              latencyMs: apiResult.latencyMs,
+              ...(apiResult.data !== undefined ? { response: apiResult.data } : {}),
+              message: apiResult.error || 'External API lookup failed.',
+              instruction: isReview
+                ? 'This selection needs correction or manual review. Read the warning/error clearly to the caller in one short sentence (for example minimum quantity or unavailable rate), and offer a WhatsApp/callback without stalling.'
+                : 'Do not stall or ask the caller to wait. Briefly explain in one sentence that you will confirm the exact quote via WhatsApp or callback.',
+            },
+          };
+        }
+        return {
+          capturedLead: null,
+          result: {
+            status: 'ok',
+            tool: name,
+            source: 'external_api',
+            statusCode: apiResult.statusCode,
+            latencyMs: apiResult.latencyMs,
+            ...(apiResult.data !== undefined
+              ? { response: apiResult.data }
+              : { responseText: apiResult.responsePreview ?? '' }),
+            executedAt: timestamp,
+          },
+        };
+      }
       return {
         capturedLead: null,
         result: {
@@ -1207,7 +1254,7 @@ function sanitizeIncomingAgent(raw: unknown): VoiceAgent | null {
       confirmBeforeActions: Boolean(candidate.behavior?.confirmBeforeActions ?? true),
       speakFirstOnConnect: Boolean(candidate.behavior?.speakFirstOnConnect ?? true),
     },
-    tools: Array.isArray(candidate.tools) ? candidate.tools.slice(0, 20) : [],
+    tools: sanitizeAgentTools(candidate.tools),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -1230,6 +1277,21 @@ async function startServer() {
   // 1. Health endpoint
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // 1a. Test an external REST API / webhook configured on an Agent Tool
+  app.post('/api/tools/test-webhook', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const webhook = sanitizeToolWebhookConfig(body.webhook ?? body);
+    if (!webhook) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid HTTPS API endpoint URL.' });
+    }
+    const sampleArgs =
+      body.sampleArgs && typeof body.sampleArgs === 'object' && !Array.isArray(body.sampleArgs)
+        ? (body.sampleArgs as Record<string, unknown>)
+        : {};
+    const result = await executeExternalToolWebhook(webhook, sampleArgs);
+    return res.status(result.ok ? 200 : 422).json(result);
   });
 
   const TELECMI_UUID_RE =
@@ -4158,6 +4220,7 @@ async function startServer() {
                         channel: 'web',
                         agentId: webCallAgent?.id ?? 'agent-priya-spp',
                         agentName: webCallAgent?.name ?? 'Priya',
+                        agentTools: webCallAgent?.tools,
                         googleAccessToken: webGoogleAccessToken,
                       });
 
@@ -4624,6 +4687,7 @@ async function startServer() {
                     callerPhone: direction === 'inbound' ? fromNumber : toNumber,
                     agentId: agent.id,
                     agentName: agent.name,
+                    agentTools: agent.tools,
                   });
 
                   callLog.transcript.push({
@@ -5122,6 +5186,7 @@ async function startServer() {
                     callerPhone: direction === 'inbound' ? fromParam : didParam,
                     agentId: agent.id,
                     agentName: agent.name,
+                    agentTools: agent.tools,
                   });
 
                   callLog.transcript.push({

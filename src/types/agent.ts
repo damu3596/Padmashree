@@ -11,12 +11,26 @@ export interface ToolParameter {
   required: boolean;
 }
 
+export type ToolWebhookMethod = 'POST' | 'GET';
+
+export interface AgentToolWebhookConfig {
+  url: string;
+  method: ToolWebhookMethod;
+  /** Optional header name for API authentication (e.g. X-API-Key or Authorization). */
+  authHeaderName?: string;
+  /** Server-side .env variable name holding the secret (must start with CALCULATOR_, TOOL_API_, ESTIMATOR_, or EXT_API_). */
+  authEnvVar?: string;
+  /** Timeout in milliseconds (clamped 1000-8000, default 5000). */
+  timeoutMs?: number;
+}
+
 export interface AgentTool {
   id: string;
   name: string;
   description: string;
   enabled: boolean;
   parameters: ToolParameter[];
+  webhook?: AgentToolWebhookConfig;
 }
 
 export interface AgentBehavior {

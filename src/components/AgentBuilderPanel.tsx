@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Globe,
   Loader2,
   Play,
   Plus,
@@ -14,11 +15,13 @@ import {
 import { TOOL_LIBRARY, VOICE_PROFILES } from '../lib/defaultAgents';
 import {
   AgentTool,
+  AgentToolWebhookConfig,
   CallSessionRecord,
   CustomerLead,
   LiveModelId,
   ThinkingLevelOption,
   ToolParameter,
+  ToolWebhookMethod,
   VoiceAgent,
   VoiceName,
 } from '../types/agent';
@@ -75,6 +78,28 @@ export function AgentBuilderPanel({
   const [newToolParams, setNewToolParams] = useState<ToolParameter[]>([
     { name: 'query', type: 'STRING', description: 'Primary input value', required: true },
   ]);
+  const [newToolWebhookEnabled, setNewToolWebhookEnabled] = useState(false);
+  const [newToolWebhookUrl, setNewToolWebhookUrl] = useState('');
+  const [newToolWebhookMethod, setNewToolWebhookMethod] = useState<ToolWebhookMethod>('POST');
+  const [newToolAuthHeader, setNewToolAuthHeader] = useState('');
+  const [newToolAuthEnvVar, setNewToolAuthEnvVar] = useState('');
+  const [newToolTimeoutMs, setNewToolTimeoutMs] = useState(5000);
+
+  // Per-tool webhook editor & test state
+  const [editingWebhookToolId, setEditingWebhookToolId] = useState<string | null>(null);
+  const [testingToolId, setTestingToolId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        statusCode?: number;
+        latencyMs?: number;
+        message: string;
+        preview?: string;
+      }
+    >
+  >({});
 
   // Inline delete confirmation state (avoids window.confirm)
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -221,6 +246,20 @@ export function AgentBuilderPanel({
     if (!cleanName || !newToolDesc.trim()) return;
 
     const validParams = newToolParams.filter((p) => p.name.trim().length > 0);
+    const trimmedWebhookUrl = newToolWebhookUrl.trim();
+    const webhook: AgentToolWebhookConfig | undefined =
+      newToolWebhookEnabled && trimmedWebhookUrl
+        ? {
+            url: trimmedWebhookUrl,
+            method: newToolWebhookMethod,
+            ...(newToolAuthHeader.trim() ? { authHeaderName: newToolAuthHeader.trim() } : {}),
+            ...(newToolAuthEnvVar.trim()
+              ? { authEnvVar: newToolAuthEnvVar.trim().toUpperCase() }
+              : {}),
+            timeoutMs: Math.max(1000, Math.min(8000, Number(newToolTimeoutMs) || 5000)),
+          }
+        : undefined;
+
     const customTool: AgentTool = {
       id: `tool-custom-${Date.now()}`,
       name: cleanName,
@@ -230,6 +269,7 @@ export function AgentBuilderPanel({
         ...p,
         name: p.name.trim().replace(/[^a-zA-Z0-9_]/g, ''),
       })),
+      ...(webhook ? { webhook } : {}),
     };
 
     updateField('tools', [...agent.tools, customTool]);
@@ -238,7 +278,80 @@ export function AgentBuilderPanel({
     setNewToolParams([
       { name: 'query', type: 'STRING', description: 'Primary input value', required: true },
     ]);
+    setNewToolWebhookEnabled(false);
+    setNewToolWebhookUrl('');
+    setNewToolWebhookMethod('POST');
+    setNewToolAuthHeader('');
+    setNewToolAuthEnvVar('');
+    setNewToolTimeoutMs(5000);
     setShowCustomToolForm(false);
+  };
+
+  const handleUpdateToolWebhook = (toolId: string, webhook?: AgentToolWebhookConfig) => {
+    updateField(
+      'tools',
+      agent.tools.map((t) => (t.id === toolId ? { ...t, webhook } : t))
+    );
+  };
+
+  const handleTestToolWebhook = async (tool: AgentTool) => {
+    if (!tool.webhook?.url.trim() || testingToolId) return;
+    setTestingToolId(tool.id);
+
+    const sampleArgs: Record<string, unknown> =
+      tool.name === 'calculatePrintQuote'
+        ? {
+            calculator: 'flyers',
+            size: 'A4',
+            paper: '100 Art',
+            side: 'Single',
+            copies: 2000,
+          }
+        : {};
+    if (tool.name !== 'calculatePrintQuote') {
+      for (const p of tool.parameters) {
+        if (!p.name) continue;
+        if (p.type === 'NUMBER') sampleArgs[p.name] = 1000;
+        else if (p.type === 'BOOLEAN') sampleArgs[p.name] = true;
+        else sampleArgs[p.name] = 'sample';
+      }
+    }
+
+    try {
+      const res = await fetch('/api/tools/test-webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webhook: tool.webhook, sampleArgs }),
+      });
+      const data = await res.json();
+      setTestResults((prev) => ({
+        ...prev,
+        [tool.id]: {
+          ok: Boolean(data.ok),
+          statusCode: data.statusCode,
+          latencyMs: data.latencyMs,
+          message: data.ok
+            ? `Connected (HTTP ${data.statusCode ?? 200} · ${data.latencyMs ?? 0}ms)`
+            : data.error || `Request failed (HTTP ${data.statusCode ?? res.status})`,
+          preview:
+            data.data !== undefined
+              ? JSON.stringify(data.data, null, 2).slice(0, 500)
+              : typeof data.responsePreview === 'string'
+              ? data.responsePreview.slice(0, 300)
+              : undefined,
+        },
+      }));
+    } catch (err) {
+      setTestResults((prev) => ({
+        ...prev,
+        [tool.id]: {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to reach test endpoint.',
+        },
+      }));
+    } finally {
+      setTestingToolId(null);
+    }
   };
 
   const handleExportJson = () => {
@@ -894,6 +1007,99 @@ export function AgentBuilderPanel({
                       ))}
                     </div>
 
+                    {/* Optional external REST API connection */}
+                    <div className="pt-3 border-t border-slate-200 space-y-3">
+                      <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={newToolWebhookEnabled}
+                          onChange={(e) => setNewToolWebhookEnabled(e.target.checked)}
+                          className="rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                        />
+                        <Globe className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Connect live external REST API (e.g. price calculator)</span>
+                      </label>
+
+                      {newToolWebhookEnabled && (
+                        <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                            <div className="sm:col-span-3 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Method
+                              </label>
+                              <select
+                                value={newToolWebhookMethod}
+                                onChange={(e) =>
+                                  setNewToolWebhookMethod(e.target.value as ToolWebhookMethod)
+                                }
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                              >
+                                <option value="POST">POST (JSON body)</option>
+                                <option value="GET">GET (Query params)</option>
+                              </select>
+                            </div>
+                            <div className="sm:col-span-9 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                HTTPS Endpoint URL
+                              </label>
+                              <input
+                                type="url"
+                                required={newToolWebhookEnabled}
+                                value={newToolWebhookUrl}
+                                onChange={(e) => setNewToolWebhookUrl(e.target.value)}
+                                placeholder="https://your-calculator.com/api/quote"
+                                className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                            <div className="sm:col-span-4 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Auth Header (optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={newToolAuthHeader}
+                                onChange={(e) => setNewToolAuthHeader(e.target.value)}
+                                placeholder="X-API-Key or Authorization"
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                              />
+                            </div>
+                            <div className="sm:col-span-5 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Server .env Var Name (optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={newToolAuthEnvVar}
+                                onChange={(e) => setNewToolAuthEnvVar(e.target.value)}
+                                placeholder="CALCULATOR_API_KEY"
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                              />
+                            </div>
+                            <div className="sm:col-span-3 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Timeout (ms)
+                              </label>
+                              <input
+                                type="number"
+                                min={1000}
+                                max={8000}
+                                step={500}
+                                value={newToolTimeoutMs}
+                                onChange={(e) => setNewToolTimeoutMs(Number(e.target.value))}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                              />
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            Store any secret token in your server&apos;s <span className="font-mono">.env</span> file (starting with <span className="font-mono">CALCULATOR_</span>, <span className="font-mono">TOOL_API_</span>, <span className="font-mono">ESTIMATOR_</span>, or <span className="font-mono">EXT_API_</span>) — never paste raw API keys here.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
                     <div className="flex items-center justify-end gap-2 pt-2">
                       <button
                         type="button"
@@ -924,60 +1130,235 @@ export function AgentBuilderPanel({
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-200">
-                    {agent.tools.map((tool) => (
-                      <div
-                        key={tool.id}
-                        className="px-6 py-4 flex items-start justify-between gap-4"
-                      >
-                        <div className="flex items-start gap-3 min-w-0">
-                          <input
-                            type="checkbox"
-                            disabled={isCallActive}
-                            checked={tool.enabled}
-                            onChange={() => handleToggleTool(tool.id)}
-                            aria-label={`Enable ${tool.name}`}
-                            className="mt-1 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-mono font-medium text-slate-900">
-                                {tool.name}
-                              </span>
-                              <span aria-hidden="true" className="text-slate-300">
-                                ·
-                              </span>
-                              <span className="text-xs text-slate-500">
-                                {tool.enabled ? 'Enabled' : 'Disabled'}
-                              </span>
-                            </div>
-                            <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                              {tool.description}
-                            </p>
-                            {tool.parameters.length > 0 && (
-                              <div className="mt-1.5 text-[11px] font-mono text-slate-400">
-                                Args:{' '}
-                                {tool.parameters
-                                  .map(
-                                    (p) =>
-                                      `${p.name}${p.required ? '*' : ''} (${p.type.toLowerCase()})`
-                                  )
-                                  .join(', ')}
+                    {agent.tools.map((tool) => {
+                      const isEditingApi = editingWebhookToolId === tool.id;
+                      const testOutcome = testResults[tool.id];
+                      const isTesting = testingToolId === tool.id;
+                      return (
+                        <div key={tool.id} className="px-6 py-4 space-y-3">
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="flex items-start gap-3 min-w-0">
+                              <input
+                                type="checkbox"
+                                disabled={isCallActive}
+                                checked={tool.enabled}
+                                onChange={() => handleToggleTool(tool.id)}
+                                aria-label={`Enable ${tool.name}`}
+                                className="mt-1 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-mono font-medium text-slate-900">
+                                    {tool.name}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-300">
+                                    ·
+                                  </span>
+                                  <span className="text-xs text-slate-500">
+                                    {tool.enabled ? 'Enabled' : 'Disabled'}
+                                  </span>
+                                  {tool.webhook?.url && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded bg-blue-50 text-[#2563EB] border border-blue-100">
+                                      <Globe className="w-3 h-3" />
+                                      {tool.webhook.method} API
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                                  {tool.description}
+                                </p>
+                                {tool.webhook?.url && (
+                                  <div className="mt-1 text-[11px] font-mono text-slate-500 truncate max-w-xl">
+                                    {tool.webhook.url}
+                                  </div>
+                                )}
+                                {tool.parameters.length > 0 && (
+                                  <div className="mt-1.5 text-[11px] font-mono text-slate-400">
+                                    Args:{' '}
+                                    {tool.parameters
+                                      .map(
+                                        (p) =>
+                                          `${p.name}${p.required ? '*' : ''} (${p.type.toLowerCase()})`
+                                      )
+                                      .join(', ')}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
-                        </div>
+                            </div>
 
-                        <button
-                          type="button"
-                          disabled={isCallActive}
-                          onClick={() => handleRemoveTool(tool.id)}
-                          aria-label={`Remove ${tool.name}`}
-                          className="p-1.5 rounded text-slate-400 hover:text-[#DC2626] hover:bg-red-50 disabled:opacity-40 transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isCallActive}
+                                onClick={() =>
+                                  setEditingWebhookToolId((prev) =>
+                                    prev === tool.id ? null : tool.id
+                                  )
+                                }
+                                className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 transition-colors whitespace-nowrap"
+                              >
+                                {tool.webhook?.url ? 'Edit API' : 'Connect API'}
+                              </button>
+                              {tool.webhook?.url && (
+                                <button
+                                  type="button"
+                                  disabled={isTesting}
+                                  onClick={() => handleTestToolWebhook(tool)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+                                >
+                                  {isTesting && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  Test API
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isCallActive}
+                                onClick={() => handleRemoveTool(tool.id)}
+                                aria-label={`Remove ${tool.name}`}
+                                className="p-1.5 rounded text-slate-400 hover:text-[#DC2626] hover:bg-red-50 disabled:opacity-40 transition-colors shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isEditingApi && (
+                            <div className="ml-7 p-3.5 bg-[#F8F9FA] border border-slate-200 rounded-lg space-y-3">
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                                <div className="sm:col-span-3 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Method
+                                  </label>
+                                  <select
+                                    value={tool.webhook?.method ?? 'POST'}
+                                    onChange={(e) =>
+                                      handleUpdateToolWebhook(tool.id, {
+                                        url: tool.webhook?.url ?? '',
+                                        method: e.target.value as ToolWebhookMethod,
+                                        authHeaderName: tool.webhook?.authHeaderName,
+                                        authEnvVar: tool.webhook?.authEnvVar,
+                                        timeoutMs: tool.webhook?.timeoutMs ?? 5000,
+                                      })
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                                  >
+                                    <option value="POST">POST (JSON)</option>
+                                    <option value="GET">GET (Query)</option>
+                                  </select>
+                                </div>
+                                <div className="sm:col-span-9 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    HTTPS Endpoint URL
+                                  </label>
+                                  <input
+                                    type="url"
+                                    value={tool.webhook?.url ?? ''}
+                                    onChange={(e) =>
+                                      handleUpdateToolWebhook(
+                                        tool.id,
+                                        e.target.value.trim()
+                                          ? {
+                                              url: e.target.value,
+                                              method: tool.webhook?.method ?? 'POST',
+                                              authHeaderName: tool.webhook?.authHeaderName,
+                                              authEnvVar: tool.webhook?.authEnvVar,
+                                              timeoutMs: tool.webhook?.timeoutMs ?? 5000,
+                                            }
+                                          : undefined
+                                      )
+                                    }
+                                    placeholder="https://your-calculator.com/api/quote"
+                                    className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB]"
+                                  />
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                                <div className="sm:col-span-4 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Auth Header (optional)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={tool.webhook?.authHeaderName ?? ''}
+                                    onChange={(e) =>
+                                      tool.webhook?.url &&
+                                      handleUpdateToolWebhook(tool.id, {
+                                        ...tool.webhook,
+                                        authHeaderName: e.target.value || undefined,
+                                      })
+                                    }
+                                    placeholder="X-API-Key"
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                                  />
+                                </div>
+                                <div className="sm:col-span-5 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Server .env Var Name
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={tool.webhook?.authEnvVar ?? ''}
+                                    onChange={(e) =>
+                                      tool.webhook?.url &&
+                                      handleUpdateToolWebhook(tool.id, {
+                                        ...tool.webhook,
+                                        authEnvVar: e.target.value.toUpperCase() || undefined,
+                                      })
+                                    }
+                                    placeholder="CALCULATOR_API_KEY"
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Timeout (ms)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={1000}
+                                    max={8000}
+                                    step={500}
+                                    value={tool.webhook?.timeoutMs ?? 5000}
+                                    onChange={(e) =>
+                                      tool.webhook?.url &&
+                                      handleUpdateToolWebhook(tool.id, {
+                                        ...tool.webhook,
+                                        timeoutMs: Number(e.target.value) || 5000,
+                                      })
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {testOutcome && (
+                            <div
+                              className={`ml-7 p-3 rounded-lg border text-xs space-y-1.5 ${
+                                testOutcome.ok
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                  : 'bg-red-50 border-red-200 text-red-900'
+                              }`}
+                            >
+                              <div className="font-medium flex items-center gap-1.5">
+                                {testOutcome.ok ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                ) : (
+                                  <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                                )}
+                                <span>{testOutcome.message}</span>
+                              </div>
+                              {testOutcome.preview && (
+                                <pre className="p-2 rounded bg-white/80 border border-black/5 text-[11px] font-mono overflow-x-auto max-h-36">
+                                  {testOutcome.preview}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

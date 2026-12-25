@@ -39,24 +39,34 @@ const DEFAULT_LEAD_SYNC_CONFIG: LeadSyncConfig = {
 
 function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
   if (agent.id !== PRIYA_AGENT.id) return agent;
+  let nextTools = [...agent.tools];
+  let changed = false;
+
   const freshSaveTool = PRIYA_AGENT.tools.find((t) => t.name === 'saveCrmLead');
-  if (!freshSaveTool) return agent;
-  const existingSaveTool = agent.tools.find((t) => t.name === 'saveCrmLead');
-  if (!existingSaveTool) {
-    return { ...agent, tools: [...agent.tools, freshSaveTool] };
+  if (freshSaveTool) {
+    const existingSaveTool = nextTools.find((t) => t.name === 'saveCrmLead');
+    if (!existingSaveTool) {
+      nextTools.push(freshSaveTool);
+      changed = true;
+    } else if (
+      !existingSaveTool.parameters.some(
+        (p) => p.name === 'eventType' || p.name === 'quantity'
+      )
+    ) {
+      nextTools = nextTools.map((t) =>
+        t.name === 'saveCrmLead' ? { ...freshSaveTool, enabled: t.enabled } : t
+      );
+      changed = true;
+    }
   }
-  const hasEnrichedFields = existingSaveTool.parameters.some(
-    (p) => p.name === 'eventType' || p.name === 'quantity'
-  );
-  if (hasEnrichedFields) return agent;
-  return {
-    ...agent,
-    tools: agent.tools.map((t) =>
-      t.name === 'saveCrmLead'
-        ? { ...freshSaveTool, enabled: t.enabled }
-        : t
-    ),
-  };
+
+  const freshCalcTool = PRIYA_AGENT.tools.find((t) => t.name === 'calculatePrintQuote');
+  if (freshCalcTool && !nextTools.some((t) => t.name === 'calculatePrintQuote')) {
+    nextTools.unshift(freshCalcTool);
+    changed = true;
+  }
+
+  return changed ? { ...agent, tools: nextTools } : agent;
 }
 
 function loadStoredAgents(): VoiceAgent[] {
