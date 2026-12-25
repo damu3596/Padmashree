@@ -3,6 +3,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import readXlsxFile from 'read-excel-file/node';
 import { extractText } from 'unpdf';
 import {
   AgentKnowledgeSource,
@@ -17,9 +18,12 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KNOWLEDGE_FILE = path.resolve(DATA_DIR, 'knowledge-base.json');
 
 const MAX_PDF_BYTES = 8 * 1024 * 1024; // 8 MB decoded PDF cap
+const MAX_EXCEL_BYTES = 8 * 1024 * 1024; // 8 MB decoded Excel/CSV cap
 const MAX_URL_BYTES = 2 * 1024 * 1024; // 2 MB fetched page cap
 const MAX_STORED_TEXT_CHARS = 120_000;
 const MAX_SHEET_ROWS = 1000;
+const MAX_EXCEL_ROWS = 5000;
+const MAX_EXCEL_COLS = 50;
 const MAX_SOURCES_PER_AGENT = 30;
 
 interface StoredKnowledgeSource extends AgentKnowledgeSource {
@@ -66,13 +70,13 @@ function writeStore(store: PersistedKnowledgeStore) {
 
 function toPublicSource(src: StoredKnowledgeSource): AgentKnowledgeSource {
   const { sheetRows, ...rest } = src;
+  const isTabular = src.type === 'google_sheets' || src.type === 'excel';
   return {
     ...rest,
-    sheetRowCount: src.type === 'google_sheets' ? (sheetRows?.length ?? src.sheetRowCount ?? 0) : undefined,
-    sheetRowsPreview:
-      src.type === 'google_sheets'
-        ? (sheetRows?.slice(0, 6) ?? src.sheetRowsPreview ?? [])
-        : undefined,
+    sheetRowCount: isTabular ? (sheetRows?.length ?? src.sheetRowCount ?? 0) : undefined,
+    sheetRowsPreview: isTabular
+      ? (sheetRows?.slice(0, 6) ?? src.sheetRowsPreview ?? [])
+      : undefined,
   };
 }
 
@@ -441,6 +445,267 @@ export async function addPdfKnowledgeSource(options: {
     fileSizeBytes: buffer.byteLength,
     pageCount: Number(extracted.totalPages ?? 1) || 1,
     lastSyncedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.sources.push(created);
+  writeStore(store);
+  return toPublicSource(created);
+}
+
+function flattenExcelCellValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? '' : value.toISOString().slice(0, 10);
+  }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value).trim();
+  }
+  if (typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if ('result' in rec && rec.result !== undefined && rec.result !== null) {
+      return flattenExcelCellValue(rec.result);
+    }
+    if (Array.isArray(rec.richText)) {
+      return rec.richText
+        .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text ?? '') : ''))
+        .join('')
+        .trim();
+    }
+    if (typeof rec.text === 'string') {
+      return rec.text.trim();
+    }
+    if (typeof rec.hyperlink === 'string') {
+      return String(rec.text ?? rec.hyperlink).trim();
+    }
+  }
+  return '';
+}
+
+function deduplicateHeaders(rawHeaders: string[]): string[] {
+  const seen = new Map<string, number>();
+  const result: string[] = [];
+  for (let i = 0; i < Math.min(rawHeaders.length, MAX_EXCEL_COLS); i++) {
+    const base = String(rawHeaders[i] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) || `Column_${i + 1}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    result.push(count === 1 ? base : `${base}_${count}`);
+  }
+  return result;
+}
+
+function parseCsvText(csvRaw: string): { headers: string[]; rows: Record<string, string>[] } {
+  const text = csvRaw.replace(/^\uFEFF/, '');
+  const matrix: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(cell);
+      matrix.push(row);
+      row = [];
+      cell = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      matrix.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+    if (matrix.length > MAX_EXCEL_ROWS + 1) break;
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    matrix.push(row);
+  }
+
+  const nonEmpty = matrix.filter((r) => r.some((v) => v.trim() !== ''));
+  if (nonEmpty.length === 0) return { headers: [], rows: [] };
+
+  const headers = deduplicateHeaders(nonEmpty[0]);
+  const rows: Record<string, string>[] = [];
+  for (let r = 1; r < nonEmpty.length && rows.length < MAX_EXCEL_ROWS; r++) {
+    const vals = nonEmpty[r];
+    const record: Record<string, string> = {};
+    let hasValue = false;
+    for (let c = 0; c < headers.length; c++) {
+      const v = String(vals[c] ?? '').trim().slice(0, 600);
+      if (v) hasValue = true;
+      record[headers[c]] = v;
+    }
+    if (hasValue) rows.push(record);
+  }
+  return { headers, rows };
+}
+
+export async function addExcelKnowledgeSource(options: {
+  agentId: string;
+  title?: string;
+  description?: string;
+  fileName: string;
+  base64Data: string;
+  sheetName?: string;
+}): Promise<AgentKnowledgeSource> {
+  const agentId = sanitizeAgentId(options.agentId);
+  const rawFileName = String(options.fileName ?? 'spreadsheet.xlsx')
+    .replace(/[^a-zA-Z0-9._ -]/g, '_')
+    .slice(0, 120);
+  const lowerName = rawFileName.toLowerCase();
+
+  if (lowerName.endsWith('.xls')) {
+    throw new Error('Legacy binary .xls files are not supported. Please re-save the file as .xlsx or .csv in Excel and upload again.');
+  }
+  const isCsv = lowerName.endsWith('.csv');
+  const isXlsx = lowerName.endsWith('.xlsx');
+  if (!isCsv && !isXlsx) {
+    throw new Error('Upload a valid .xlsx Excel workbook or .csv spreadsheet file.');
+  }
+
+  const rawBase64 = String(options.base64Data ?? '').replace(/^data:[^;]+;base64,/, '').trim();
+  if (!rawBase64) {
+    throw new Error('No spreadsheet file data received.');
+  }
+  const estimatedBytes = Math.floor((rawBase64.length * 3) / 4);
+  if (estimatedBytes > MAX_EXCEL_BYTES) {
+    throw new Error('Spreadsheet file exceeds the 8 MB upload limit.');
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.byteLength > MAX_EXCEL_BYTES) {
+    throw new Error('Spreadsheet file exceeds the 8 MB upload limit.');
+  }
+
+  let headers: string[] = [];
+  let rows: Record<string, string>[] = [];
+  let sheetNames: string[] = [];
+  let usedSheetName = '';
+
+  if (isCsv) {
+    const parsed = parseCsvText(buffer.toString('utf8'));
+    headers = parsed.headers;
+    rows = parsed.rows;
+    sheetNames = ['CSV'];
+    usedSheetName = 'CSV';
+  } else {
+    // Verify ZIP/OOXML magic header (PK\x03\x04)
+    if (
+      buffer.byteLength < 4 ||
+      buffer[0] !== 0x50 ||
+      buffer[1] !== 0x4b ||
+      buffer[2] !== 0x03 ||
+      buffer[3] !== 0x04
+    ) {
+      throw new Error('The uploaded file is not a valid .xlsx Excel workbook.');
+    }
+
+    const allSheets = (await readXlsxFile(buffer)).filter(
+      (ws) => Array.isArray(ws.data) && ws.data.length > 0
+    );
+    if (allSheets.length === 0) {
+      throw new Error('This Excel workbook does not contain any populated sheets.');
+    }
+
+    const requestedTab = String(options.sheetName ?? '').trim().toLowerCase();
+    const selectedSheets = requestedTab
+      ? allSheets.filter((ws) => ws.sheet.trim().toLowerCase() === requestedTab)
+      : allSheets;
+    if (selectedSheets.length === 0) {
+      const available = allSheets.map((ws) => ws.sheet).join(', ');
+      throw new Error(`Sheet "${options.sheetName}" was not found. Available sheets: ${available}`);
+    }
+
+    sheetNames = selectedSheets.map((ws) => ws.sheet);
+    usedSheetName = sheetNames.length === 1 ? sheetNames[0] : `${sheetNames.length} sheets`;
+    const includeSheetCol = selectedSheets.length > 1;
+    const headerSet = new Set<string>(includeSheetCol ? ['Sheet'] : []);
+
+    for (const ws of selectedSheets) {
+      let wsHeaders: string[] = [];
+      let headerRowFound = false;
+      for (const rawRow of ws.data) {
+        if (rows.length >= MAX_EXCEL_ROWS) break;
+        const flat = rawRow
+          .slice(0, MAX_EXCEL_COLS)
+          .map((v) => flattenExcelCellValue(v));
+        if (!flat.some(Boolean)) continue;
+
+        if (!headerRowFound) {
+          wsHeaders = deduplicateHeaders(flat);
+          wsHeaders.forEach((h) => headerSet.add(h));
+          headerRowFound = true;
+          continue;
+        }
+
+        const record: Record<string, string> = {};
+        if (includeSheetCol) record.Sheet = ws.sheet.slice(0, 60);
+        let hasValue = false;
+        for (let i = 0; i < wsHeaders.length; i++) {
+          const val = (flat[i] ?? '').slice(0, 600);
+          if (val) hasValue = true;
+          record[wsHeaders[i]] = val;
+        }
+        if (hasValue) rows.push(record);
+      }
+    }
+
+    headers = Array.from(headerSet).slice(0, MAX_EXCEL_COLS);
+  }
+
+  if (rows.length === 0) {
+    throw new Error('No data rows were found below the header row in this spreadsheet.');
+  }
+
+  const store = readStore();
+  if (store.sources.filter((s) => s.agentId === agentId).length >= MAX_SOURCES_PER_AGENT) {
+    throw new Error(`Maximum of ${MAX_SOURCES_PER_AGENT} knowledge sources per agent reached.`);
+  }
+
+  const now = new Date().toISOString();
+  const title =
+    String(options.title ?? '').trim().slice(0, 120) ||
+    rawFileName.replace(/\.(xlsx|csv)$/i, '') ||
+    'Excel Spreadsheet';
+
+  const created: StoredKnowledgeSource = {
+    id: `kb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    agentId,
+    type: 'excel',
+    title,
+    description:
+      String(options.description ?? '').trim().slice(0, 280) ||
+      `Local spreadsheet "${rawFileName}" (${rows.length} rows) for live lookups during calls.`,
+    enabled: true,
+    charCount: rows.reduce((acc, r) => acc + JSON.stringify(r).length, 0),
+    fileName: rawFileName,
+    fileSizeBytes: buffer.byteLength,
+    sheetName: usedSheetName,
+    sheetNames,
+    sheetHeaders: headers,
+    sheetRows: rows,
+    sheetRowCount: rows.length,
+    lastSyncedAt: now,
+    lastError: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -1038,6 +1303,28 @@ export async function queryAgentKnowledgeBase(options: {
         continue;
       }
 
+      if (src.type === 'excel' && Array.isArray(src.sheetRows)) {
+        const hits = searchStructuredRows(src.sheetRows, query, 6);
+        checkedSources.push({
+          id: src.id,
+          title: src.title,
+          type: src.type,
+          mode: 'excel_rows',
+          hits: hits.length,
+        });
+        for (const hit of hits) {
+          matches.push({
+            sourceId: src.id,
+            sourceTitle: src.title,
+            sourceType: 'excel',
+            mode: 'excel_rows',
+            score: hit.score + 5,
+            record: hit.record,
+          });
+        }
+        continue;
+      }
+
       if (src.content) {
         const hits = searchDocumentText(src.content, query, 3);
         checkedSources.push({
@@ -1113,6 +1400,10 @@ export function buildKnowledgeSystemContext(agentId: string): string {
     } else if (src.type === 'google_sheets') {
       lines.push(
         `- [Google Sheet] "${src.title}" (tab: ${src.sheetName}; columns: ${(src.sheetHeaders ?? []).join(', ')}; ${src.sheetRowCount ?? 0} rows)${src.description ? ` — ${src.description}` : ''}`
+      );
+    } else if (src.type === 'excel') {
+      lines.push(
+        `- [Excel / CSV File] "${src.title}" (file: ${src.fileName ?? 'spreadsheet'}; sheet: ${src.sheetName ?? 'Sheet1'}; columns: ${(src.sheetHeaders ?? []).slice(0, 20).join(', ')}; ${src.sheetRowCount ?? 0} rows)${src.description ? ` — ${src.description}` : ''}`
       );
     } else if (src.type === 'pdf') {
       lines.push(

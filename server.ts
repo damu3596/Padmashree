@@ -71,6 +71,7 @@ import {
 } from './server/automationStore';
 import {
   addDatabaseKnowledgeSource,
+  addExcelKnowledgeSource,
   addOrUpdateSheetKnowledgeSource,
   addPdfKnowledgeSource,
   addTextNoteKnowledgeSource,
@@ -288,7 +289,7 @@ function buildFunctionDeclarations(
     declarations.push({
       name: 'queryKnowledgeBase',
       description:
-        'Search this agent’s live connected Knowledge Base (SQL databases, Google Sheets, PDFs, website URLs, and text notes) to look up a caller’s current order/ticket/enquiry status, pricing, policies, or verified facts.',
+        'Search this agent’s live connected Knowledge Base (SQL databases, Google Sheets, local Excel/CSV files, PDFs, website URLs, and text notes) to look up a caller’s current order/ticket/enquiry status, pricing, policies, or verified facts.',
       ...(isExtendedThinking ? { behavior: Behavior.NON_BLOCKING } : {}),
       parameters: {
         type: Type.OBJECT,
@@ -301,7 +302,7 @@ function buildFunctionDeclarations(
           sourceType: {
             type: Type.STRING,
             description:
-              'Optional filter: all, database, google_sheets, pdf, url, or text_note. Defaults to all.',
+              'Optional filter: all, database, google_sheets, excel, pdf, url, or text_note. Defaults to all.',
           },
         },
         required: ['query'],
@@ -352,6 +353,7 @@ async function executeAgentTool(
       const allowedSourceType =
         rawSourceType === 'database' ||
         rawSourceType === 'google_sheets' ||
+        rawSourceType === 'excel' ||
         rawSourceType === 'pdf' ||
         rawSourceType === 'url' ||
         rawSourceType === 'text_note'
@@ -1219,7 +1221,7 @@ async function startServer() {
     },
   });
   app.use((req, res, next) => {
-    if (req.path.endsWith('/knowledge/pdf')) {
+    if (req.path.endsWith('/knowledge/pdf') || req.path.endsWith('/knowledge/excel')) {
       return next();
     }
     return defaultJsonParser(req, res, next);
@@ -1586,6 +1588,45 @@ async function startServer() {
     });
   });
 
+  app.post('/api/piopiy/worker/event', (req, res) => {
+    if (!verifySipBridgeAuth(req)) {
+      return res.status(401).json({ error: 'Unauthorized worker token.' });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawCallId = typeof body.callId === 'string' ? body.callId.trim() : '';
+    const rawStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+    const allowedStatuses = new Set(['ringing', 'live', 'completed', 'failed']);
+    if (!rawCallId || !allowedStatuses.has(rawStatus)) {
+      return res.status(400).json({ error: 'Valid callId and status (ringing|live|completed|failed) are required.' });
+    }
+
+    const existing = telecmiCallLogs.find((c) => c.callId === rawCallId);
+    const direction = body.direction === 'outbound' ? 'outbound' : existing?.direction || 'inbound';
+    const fromDigits = sanitizePhoneDigits(body.from) || existing?.from || '';
+    const toDigits = sanitizePhoneDigits(body.to) || existing?.to || '';
+    const durationSeconds =
+      typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
+        ? Math.max(0, Math.round(body.durationSeconds))
+        : existing?.durationSeconds || 0;
+
+    recordTelecmiCallLog({
+      id: existing?.id || `piopiy-${Date.now()}`,
+      callId: rawCallId,
+      direction,
+      from: fromDigits,
+      to: toDigits,
+      agentName: existing?.agentName || boundTelecmiAgent.name,
+      voice: existing?.voice || boundTelecmiAgent.voice,
+      status: rawStatus as TelecmiCallLog['status'],
+      startedAt: existing?.startedAt || new Date().toISOString(),
+      durationSeconds,
+      sampleRate: existing?.sampleRate || 16000,
+      transcript: existing?.transcript || [],
+    });
+
+    return res.json({ ok: true, callId: rawCallId, status: rawStatus });
+  });
+
   app.post('/api/piopiy/agent/call', async (req, res) => {
     const agentId = (process.env.PIOPIY_AGENT_ID || '').trim();
     const token = (process.env.PIOPIY_TOKEN || '').trim();
@@ -1630,19 +1671,58 @@ async function startServer() {
           agent_id: agentId,
         }),
       });
-      const upstreamJson = (await upstreamRes.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!upstreamRes.ok) {
+      const upstreamText = await upstreamRes.text();
+      let upstreamJson: Record<string, unknown> = {};
+      try {
+        upstreamJson = JSON.parse(upstreamText) as Record<string, unknown>;
+      } catch {
+        upstreamJson = {};
+      }
+      const dataObj =
+        upstreamJson.data && typeof upstreamJson.data === 'object'
+          ? (upstreamJson.data as Record<string, unknown>)
+          : undefined;
+
+      const numericCode =
+        typeof upstreamJson.cmi_code === 'number'
+          ? upstreamJson.cmi_code
+          : typeof upstreamJson.code === 'number'
+          ? upstreamJson.code
+          : upstreamRes.status;
+      const bodyStatus =
+        typeof upstreamJson.status === 'string' ? upstreamJson.status.toLowerCase() : '';
+      const hasErrorField =
+        upstreamJson.success === false ||
+        Boolean(upstreamJson.error) ||
+        bodyStatus === 'error' ||
+        bodyStatus === 'failed' ||
+        numericCode >= 400;
+
+      if (!upstreamRes.ok || hasErrorField) {
         const msg =
           (typeof upstreamJson.message === 'string' && upstreamJson.message) ||
+          (typeof upstreamJson.msg === 'string' && upstreamJson.msg) ||
           (typeof upstreamJson.error === 'string' && upstreamJson.error) ||
-          `PIOPIY Agent API returned HTTP ${upstreamRes.status}.`;
+          (upstreamText && !upstreamText.startsWith('{')
+            ? upstreamText.slice(0, 200)
+            : `PIOPIY Agent API returned HTTP ${upstreamRes.status}.`);
         return res.status(502).json({ error: msg });
       }
 
       const callId =
         (typeof upstreamJson.call_id === 'string' && upstreamJson.call_id) ||
+        (typeof dataObj?.call_id === 'string' && dataObj.call_id) ||
         (typeof upstreamJson.request_id === 'string' && upstreamJson.request_id) ||
+        (typeof dataObj?.request_id === 'string' && dataObj.request_id) ||
         `piopiy_${Date.now()}`;
+      const roomName =
+        (typeof upstreamJson.room_name === 'string' && upstreamJson.room_name) ||
+        (typeof dataObj?.room_name === 'string' && dataObj.room_name) ||
+        null;
+      const apiStatus =
+        (typeof dataObj?.status === 'string' && dataObj.status) ||
+        (typeof upstreamJson.status === 'string' && upstreamJson.status) ||
+        'queued';
 
       recordTelecmiCallLog({
         id: `piopiy-${Date.now()}`,
@@ -1662,6 +1742,8 @@ async function startServer() {
       return res.json({
         ok: true,
         callId,
+        roomName,
+        apiStatus,
         callerId: callerIdDigits,
         toNumber: toDigits,
         agentId,
@@ -2775,6 +2857,39 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/agents/:agentId/knowledge/excel',
+    express.json({ limit: '12mb' }),
+    async (req, res) => {
+      const agentId = String(req.params.agentId ?? '');
+      if (!isValidAgentId(agentId)) {
+        return res.status(400).json({ error: 'Invalid agent ID.' });
+      }
+      const body = (req.body ?? {}) as {
+        title?: unknown;
+        description?: unknown;
+        fileName?: unknown;
+        base64Data?: unknown;
+        sheetName?: unknown;
+      };
+      try {
+        const source = await addExcelKnowledgeSource({
+          agentId,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          description: typeof body.description === 'string' ? body.description : undefined,
+          fileName: String(body.fileName ?? 'spreadsheet.xlsx'),
+          base64Data: String(body.base64Data ?? ''),
+          sheetName: typeof body.sheetName === 'string' ? body.sheetName : undefined,
+        });
+        return res.json({ source });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to parse Excel/CSV file.',
+        });
+      }
+    }
+  );
+
   app.post('/api/agents/:agentId/knowledge/url', async (req, res) => {
     const agentId = String(req.params.agentId ?? '');
     if (!isValidAgentId(agentId)) {
@@ -2944,6 +3059,7 @@ async function startServer() {
     const sourceType =
       rawType === 'database' ||
       rawType === 'google_sheets' ||
+      rawType === 'excel' ||
       rawType === 'pdf' ||
       rawType === 'url' ||
       rawType === 'text_note'

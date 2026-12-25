@@ -11,6 +11,7 @@ Run on Python 3.11+:
 """
 
 import os
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,6 +30,7 @@ from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 from pipecat_piopiy import PiopiyCallControl, PiopiyRunner, piopiy_tools
 from pipecat_piopiy.processors import PiopiyEventsProcessor
 
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 load_dotenv()
 
 CADENCE_HTTP_URL = os.getenv("CADENCE_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
@@ -73,73 +75,144 @@ async def fetch_agent_config() -> dict[str, Any]:
     }
 
 
+async def report_call_event(
+    call_id: str,
+    status: str,
+    direction: str = "inbound",
+    duration_seconds: int = 0,
+    from_num: str = "",
+    to_num: str = "",
+) -> None:
+    if not call_id:
+        return
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if SIP_BRIDGE_TOKEN:
+        headers["X-SIP-Bridge-Token"] = SIP_BRIDGE_TOKEN
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            await client.post(
+                f"{CADENCE_HTTP_URL}/api/piopiy/worker/event",
+                headers=headers,
+                json={
+                    "callId": call_id,
+                    "status": status,
+                    "direction": direction,
+                    "durationSeconds": max(0, int(duration_seconds)),
+                    "from": from_num,
+                    "to": to_num,
+                },
+            )
+    except Exception as exc:
+        print(f"[pipecat-piopiy] Event report skipped ({exc})")
+
+
 async def bot(transport, call) -> None:
+    import time
+
     if not GEMINI_API_KEY:
         raise RuntimeError("Missing GEMINI_API_KEY (or GOOGLE_API_KEY) in environment.")
 
-    agent_cfg = await fetch_agent_config()
-    direction = getattr(call, "direction", "inbound") or "inbound"
-    system_prompt = str(agent_cfg.get("systemPrompt") or DEFAULT_PROMPT).strip()
-    voice_name = str(agent_cfg.get("voice") or "Kore").strip() or "Kore"
-    greeting = str(
-        agent_cfg.get("outboundGreeting")
-        if direction == "outbound" and agent_cfg.get("outboundGreeting")
-        else agent_cfg.get("greeting") or ""
-    ).strip()
+    call_id = str(getattr(call, "call_id", "") or getattr(call, "id", "") or "")
+    direction = str(getattr(call, "direction", "inbound") or "inbound")
+    from_num = str(getattr(call, "from_number", "") or getattr(call, "caller_id", "") or "")
+    to_num = str(getattr(call, "to_number", "") or getattr(call, "to", "") or "")
+    joined_at: float | None = None
 
-    if greeting:
-        system_prompt = f"{system_prompt}\n\nOpen the call by saying: \"{greeting}\""
+    try:
+        agent_cfg = await fetch_agent_config()
+        system_prompt = str(agent_cfg.get("systemPrompt") or DEFAULT_PROMPT).strip()
+        voice_name = str(agent_cfg.get("voice") or "Kore").strip() or "Kore"
+        greeting = str(
+            agent_cfg.get("outboundGreeting")
+            if direction == "outbound" and agent_cfg.get("outboundGreeting")
+            else agent_cfg.get("greeting") or ""
+        ).strip()
 
-    control = PiopiyCallControl(call)
-    tool_kwargs: dict[str, Any] = {}
-    if TRANSFER_NUMBER:
-        tool_kwargs["transfer_number"] = TRANSFER_NUMBER
-    if TRANSFER_CALLER_ID:
-        tool_kwargs["transfer_caller_id"] = TRANSFER_CALLER_ID
-    tools = piopiy_tools(control, **tool_kwargs)
+        if greeting:
+            system_prompt = f'{system_prompt}\n\nOpen the call by saying: "{greeting}"'
 
-    llm = GeminiLiveLLMService(
-        api_key=GEMINI_API_KEY,
-        settings=GeminiLiveLLMService.Settings(
-            model=GEMINI_LIVE_MODEL,
-            voice=voice_name,
-            system_instruction=system_prompt,
-        ),
-    )
+        control = PiopiyCallControl(call)
+        tool_kwargs: dict[str, Any] = {}
+        if TRANSFER_NUMBER:
+            tool_kwargs["transfer_number"] = TRANSFER_NUMBER
+        if TRANSFER_CALLER_ID:
+            tool_kwargs["transfer_caller_id"] = TRANSFER_CALLER_ID
+        tools = piopiy_tools(control, **tool_kwargs)
 
-    context = LLMContext(
-        messages=[{"role": "system", "content": system_prompt}],
-        tools=tools.schemas,
-    )
-    aggregators = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+        llm = GeminiLiveLLMService(
+            api_key=GEMINI_API_KEY,
+            settings=GeminiLiveLLMService.Settings(
+                model=GEMINI_LIVE_MODEL,
+                voice=voice_name,
+                system_instruction=system_prompt,
+            ),
+        )
 
-    pipeline = Pipeline(
-        [
-            transport.input(),
-            PiopiyEventsProcessor(call),
-            aggregators.user(),
-            llm,
-            transport.output(),
-            aggregators.assistant(),
-        ]
-    )
+        context = LLMContext(
+            messages=[{"role": "system", "content": system_prompt}],
+            tools=tools.schemas,
+        )
+        aggregators = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        )
 
-    task = PipelineTask(pipeline)
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                PiopiyEventsProcessor(call),
+                aggregators.user(),
+                llm,
+                transport.output(),
+                aggregators.assistant(),
+            ]
+        )
 
-    @transport.event_handler("on_first_participant_joined")
-    async def on_caller_joined(_t, _participant_id):
-        await task.queue_frames([LLMRunFrame()])
+        task = PipelineTask(pipeline)
 
-    @transport.event_handler("on_participant_left")
-    async def on_caller_left(_t, _participant_id, _reason):
-        await task.cancel()
+        @transport.event_handler("on_first_participant_joined")
+        async def on_caller_joined(_t, _participant_id):
+            nonlocal joined_at
+            joined_at = time.monotonic()
+            await report_call_event(call_id, "live", direction, 0, from_num, to_num)
+            await task.queue_frames([LLMRunFrame()])
 
-    await PipelineRunner(handle_sigint=False).run(task)
+        @transport.event_handler("on_participant_left")
+        async def on_caller_left(_t, _participant_id, _reason):
+            dur = int(time.monotonic() - joined_at) if joined_at is not None else 0
+            await report_call_event(
+                call_id,
+                "completed" if joined_at is not None else "failed",
+                direction,
+                dur,
+                from_num,
+                to_num,
+            )
+            await task.cancel()
+
+        await PipelineRunner(handle_sigint=False).run(task)
+    except Exception as exc:
+        print(f"[pipecat-piopiy] Call failed ({call_id}): {exc}")
+        await report_call_event(call_id, "failed", direction, 0, from_num, to_num)
+        raise
 
 
 if __name__ == "__main__":
+    _agent_id = (os.getenv("PIOPIY_AGENT_ID") or os.getenv("TELECMI_AGENT_ID") or "").strip()
+    _token = (os.getenv("PIOPIY_TOKEN") or os.getenv("TELECMI_TOKEN") or "").strip()
+    _missing = [
+        name
+        for name, val in [
+            ("PIOPIY_AGENT_ID", _agent_id),
+            ("PIOPIY_TOKEN", _token),
+            ("GEMINI_API_KEY", GEMINI_API_KEY.strip()),
+        ]
+        if not val
+    ]
+    if _missing:
+        raise SystemExit(
+            f"[pipecat-piopiy] Missing required .env values: {', '.join(_missing)}. "
+            "Add them to /opt/cadence/.env and restart piopiy-worker."
+        )
     print("[pipecat-piopiy] Starting TeleCMI PIOPIY worker (outbound connection, no SIP port 5060 needed)...")
     PiopiyRunner().run(bot)

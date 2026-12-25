@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Database,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   FileUp,
   Globe,
@@ -67,6 +68,12 @@ const SOURCE_TYPES: {
     label: 'PDF Document',
     subtitle: 'Catalogues, manuals, SOPs',
     icon: FileText,
+  },
+  {
+    id: 'excel',
+    label: 'Excel / CSV',
+    subtitle: 'Local .xlsx or .csv sheets',
+    icon: FileSpreadsheet,
   },
   {
     id: 'url',
@@ -144,6 +151,12 @@ export function AgentKnowledgeTab({
   const [pdfTitle, setPdfTitle] = useState('');
   const [pdfDescription, setPdfDescription] = useState('');
   const [pdfFile, setPdfFile] = useState<File | null>(null);
+
+  // Local Excel / CSV form state
+  const [excelTitle, setExcelTitle] = useState('');
+  const [excelDescription, setExcelDescription] = useState('');
+  const [excelSheetName, setExcelSheetName] = useState('');
+  const [excelFile, setExcelFile] = useState<File | null>(null);
 
   // URL form state
   const [urlInput, setUrlInput] = useState('');
@@ -352,6 +365,67 @@ export function AgentKnowledgeTab({
       await loadSources();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'PDF upload failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Handle local Excel (.xlsx) / CSV file selection & upload
+  const handleExcelFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    setExcelFile(file);
+    if (file && !excelTitle.trim()) {
+      setExcelTitle(file.name.replace(/\.(xlsx|xls|csv)$/i, ''));
+    }
+  };
+
+  const handleAddExcel = async (e: FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!excelFile) {
+      setBannerError('Select a local .xlsx or .csv file (up to 8 MB) first.');
+      return;
+    }
+    if (excelFile.name.toLowerCase().endsWith('.xls')) {
+      setBannerError('Legacy .xls files are not supported. Please re-save as .xlsx or .csv in Excel.');
+      return;
+    }
+    if (excelFile.size > 8 * 1024 * 1024) {
+      setBannerError('Spreadsheet exceeds the 8 MB upload limit.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Failed to read Excel/CSV file.'));
+        reader.readAsDataURL(excelFile);
+      });
+
+      const res = await fetch(`/api/agents/${encodeURIComponent(agent.id)}/knowledge/excel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: excelTitle,
+          description: excelDescription,
+          sheetName: excelSheetName.trim() || undefined,
+          fileName: excelFile.name,
+          base64Data,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not index Excel/CSV file.');
+      setExcelFile(null);
+      setExcelTitle('');
+      setExcelDescription('');
+      setExcelSheetName('');
+      setBannerSuccess(
+        `Indexed ${data.source.sheetRowCount ?? 0} row(s) (${(data.source.sheetHeaders ?? []).length} columns) from "${data.source.title}".`
+      );
+      await loadSources();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Excel/CSV upload failed.');
     } finally {
       setSubmitting(false);
     }
@@ -647,6 +721,12 @@ export function AgentKnowledgeTab({
             <FileText className="w-3 h-3" /> PDF
           </span>
         );
+      case 'excel':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-teal-200 bg-teal-50 text-teal-700">
+            <FileSpreadsheet className="w-3 h-3" /> Excel / CSV
+          </span>
+        );
       case 'url':
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-sky-200 bg-sky-50 text-sky-700">
@@ -688,7 +768,7 @@ export function AgentKnowledgeTab({
             </span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Connect PDFs, website URLs, live SQL databases, Google Sheets, and text notes. Whenever a caller asks for their current order, ticket, or enquiry status—or asks about policies and pricing—your voice agent automatically queries these sources live during the call.
+            Connect PDFs, local Excel/CSV spreadsheets, website URLs, live SQL databases, Google Sheets, and text notes. Whenever a caller asks for their current order, ticket, or enquiry status—or asks about policies and pricing—your voice agent automatically queries these sources live during the call.
           </p>
         </div>
         <div className="flex items-center gap-2 text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
@@ -723,8 +803,8 @@ export function AgentKnowledgeTab({
           </p>
         </div>
 
-        {/* 5-Type Selector */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        {/* 6-Type Selector */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
           {SOURCE_TYPES.map((st) => {
             const Icon = st.icon;
             const active = selectedAddType === st.id;
@@ -875,6 +955,87 @@ export function AgentKnowledgeTab({
               >
                 {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileUp className="w-3.5 h-3.5" />}
                 Upload &amp; Extract PDF
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Form: LOCAL EXCEL / CSV FILE */}
+        {selectedAddType === 'excel' && (
+          <form onSubmit={handleAddExcel} className="space-y-3 pt-1">
+            <div className="border-2 border-dashed border-slate-200 rounded-lg p-5 bg-[#F8F9FA] text-center">
+              <FileSpreadsheet className="w-6 h-6 text-teal-600 mx-auto mb-2" />
+              <label className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg bg-white border border-slate-200 text-slate-800 hover:bg-slate-50 cursor-pointer">
+                <span>{excelFile ? 'Change Excel / CSV File' : 'Choose Excel (.xlsx) or CSV File'}</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+                  disabled={isCallActive || submitting}
+                  onChange={handleExcelFileChange}
+                  className="hidden"
+                />
+              </label>
+              <p className="text-[11px] text-slate-500 mt-2">
+                {excelFile
+                  ? `Selected: ${excelFile.name} (${formatBytes(excelFile.size)})`
+                  : 'Upload local price lists, product catalogues, order status sheets, or FAQs (.xlsx or .csv, up to 8 MB / 5,000 rows).'}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Source Title
+                </label>
+                <input
+                  type="text"
+                  disabled={isCallActive || submitting}
+                  value={excelTitle}
+                  onChange={(e) => setExcelTitle(e.target.value)}
+                  placeholder="Auto-filled from filename"
+                  className="w-full px-3 py-2 text-xs bg-[#F8F9FA] border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] focus:bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Sheet Tab Name (optional)
+                </label>
+                <input
+                  type="text"
+                  disabled={isCallActive || submitting}
+                  value={excelSheetName}
+                  onChange={(e) => setExcelSheetName(e.target.value)}
+                  placeholder="Leave blank to read all sheets"
+                  className="w-full px-3 py-2 text-xs bg-[#F8F9FA] border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] focus:bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  What is inside? (optional)
+                </label>
+                <input
+                  type="text"
+                  disabled={isCallActive || submitting}
+                  value={excelDescription}
+                  onChange={(e) => setExcelDescription(e.target.value)}
+                  placeholder="e.g. Card pricing, stock, or order status"
+                  className="w-full px-3 py-2 text-xs bg-[#F8F9FA] border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] focus:bg-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={isCallActive || submitting || !excelFile}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#2563EB] text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
+              >
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                Upload &amp; Index Excel / CSV
               </button>
             </div>
           </form>
@@ -1228,7 +1389,7 @@ export function AgentKnowledgeTab({
         ) : sources.length === 0 ? (
           <div className="py-8 px-4 text-center rounded-lg border border-dashed border-slate-200 bg-[#F8F9FA]">
             <p className="text-xs font-medium text-slate-700">
-              No PDFs, URLs, Databases, or Google Sheets connected yet for {agent.name}.
+              No PDFs, Excel/CSV files, URLs, Databases, or Google Sheets connected yet for {agent.name}.
             </p>
             <p className="text-[11px] text-slate-500 mt-1">
               Add a source above so callers can check their live status or get answers directly from your docs.
@@ -1301,6 +1462,12 @@ export function AgentKnowledgeTab({
                           <span>
                             Tab: <strong className="font-medium text-slate-700">{src.sheetName}</strong> •{' '}
                             {src.sheetRowCount ?? 0} synced rows
+                          </span>
+                        )}
+                        {src.type === 'excel' && (
+                          <span>
+                            {src.fileName} • {src.sheetName || 'Sheet1'} •{' '}
+                            {src.sheetRowCount ?? 0} rows • {(src.sheetHeaders ?? []).length} cols
                           </span>
                         )}
                         {src.type === 'text_note' && (
@@ -1383,10 +1550,10 @@ export function AgentKnowledgeTab({
                             ))}
                           </div>
                         </div>
-                      ) : src.type === 'google_sheets' ? (
+                      ) : src.type === 'google_sheets' || src.type === 'excel' ? (
                         <div className="space-y-2 overflow-x-auto">
                           <p className="text-[11px] font-medium text-slate-600">
-                            Synced Preview (first {(src.sheetRowsPreview ?? []).length} rows):
+                            {src.type === 'excel' ? 'Uploaded' : 'Synced'} Preview (first {(src.sheetRowsPreview ?? []).length} rows):
                           </p>
                           {(src.sheetRowsPreview ?? []).length === 0 ? (
                             <p className="text-xs text-slate-500">No rows synced yet.</p>
@@ -1459,6 +1626,7 @@ export function AgentKnowledgeTab({
             <option value="all">All Active Sources</option>
             <option value="database">SQL Databases</option>
             <option value="google_sheets">Google Sheets</option>
+            <option value="excel">Excel / CSV Files</option>
             <option value="pdf">PDF Documents</option>
             <option value="url">Website URLs</option>
             <option value="text_note">Text Notes</option>

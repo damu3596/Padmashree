@@ -291,13 +291,21 @@ const controlServer = http.createServer((req, res) => {
       const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', cliCommand], {
         timeout: 6000,
       });
+      const output = (stdout || stderr || '').trim();
+      if (/unable to request|no such context|no such extension|failed|error|invalid/i.test(output)) {
+        pendingOutboundCalls.pop();
+        console.error(`[sip-bridge] Originate rejected by Asterisk (${callId}): ${output}`);
+        return respondJson(502, {
+          error: `Asterisk rejected originate: ${output.slice(0, 200)}`,
+        });
+      }
       console.log(`[sip-bridge] Originated outbound ${callId} -> ${to}`);
       return respondJson(200, {
         ok: true,
         callId,
         to,
         fromDid,
-        asterisk: (stdout || stderr || '').trim().slice(0, 200),
+        asterisk: output.slice(0, 200),
       });
     } catch (err) {
       pendingOutboundCalls.pop();

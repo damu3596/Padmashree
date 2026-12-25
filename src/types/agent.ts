@@ -454,6 +454,7 @@ export interface AutomationRunLog {
 export type KnowledgeSourceType =
   | 'text_note'
   | 'pdf'
+  | 'excel'
   | 'url'
   | 'database'
   | 'google_sheets';
@@ -468,7 +469,7 @@ export interface AgentKnowledgeSource {
   // Text Note / PDF / URL extracted content
   content?: string;
   charCount: number;
-  // PDF metadata
+  // PDF / Excel metadata
   fileName?: string;
   fileSizeBytes?: number;
   pageCount?: number;
@@ -480,10 +481,11 @@ export interface AgentKnowledgeSource {
   dbPrimaryKey?: string;
   dbColumns?: string[];
   dbSearchColumns?: string[];
-  // Google Sheets metadata (queried live via token or synced snapshot)
+  // Google Sheets & Excel/CSV metadata (queried live via token or synced/uploaded rows)
   spreadsheetId?: string;
   spreadsheetTitle?: string;
   sheetName?: string;
+  sheetNames?: string[];
   sheetHeaders?: string[];
   sheetRowCount?: number;
   sheetRowsPreview?: Record<string, string>[];
@@ -497,7 +499,7 @@ export interface KnowledgeQueryMatch {
   sourceId: string;
   sourceTitle: string;
   sourceType: KnowledgeSourceType;
-  mode: 'live_db' | 'live_sheets' | 'synced_sheets' | 'document_excerpt';
+  mode: 'live_db' | 'live_sheets' | 'synced_sheets' | 'excel_rows' | 'document_excerpt';
   score: number;
   snippet?: string;
   record?: Record<string, string>;

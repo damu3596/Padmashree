@@ -497,6 +497,9 @@ export function AgentBuilderPanel({
                     placeholder="Define how your agent speaks, handles edge cases, and uses its tools..."
                     className="w-full px-3.5 py-2.5 text-sm leading-relaxed bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:bg-slate-50 disabled:text-slate-500 transition-colors resize-y"
                   />
+                  <p className="text-[11px] text-slate-500">
+                    Edits auto-save immediately and apply to both live web calls and phone calls. Connected Knowledge Base sources (including uploaded Excel/CSV files) are injected automatically.
+                  </p>
                 </div>
 
                 {/* Spoken conversation behavior controls */}

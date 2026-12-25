@@ -77,6 +77,7 @@ export function PiopiyPipecatCard() {
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
         callId?: string;
+        apiStatus?: string;
         toNumber?: string;
       };
       if (!res.ok) {
@@ -88,9 +89,9 @@ export function PiopiyPipecatCard() {
       }
       setResult({
         ok: true,
-        message: `Call initiated to ${data.toNumber || toNumber}${
-          data.callId ? ` (ID: ${data.callId})` : ''
-        }.`,
+        message: `Request accepted (${data.apiStatus || 'queued'}) for ${
+          data.toNumber || toNumber
+        }${data.callId ? ` · ID: ${data.callId}` : ''}. Waiting for worker & recipient to answer.`,
       });
       setToNumber('');
     } catch (err) {
