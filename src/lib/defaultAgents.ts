@@ -397,6 +397,8 @@ export const PRIYA_AGENT: VoiceAgent = {
   thinkingLevel: 'LOW',
   openingGreeting:
     'Vanakkam! Thank you for calling Sri Padmavathi Press. This is Priya. How may I help you with your wedding cards or printing enquiry today?',
+  knownCallerGreeting:
+    'Vanakkam {{name}}! Welcome back to Sri Padmavathi Press. This is Priya. How may I help you today?',
   outboundGreeting:
     'Vanakkam! This is Priya calling from Sri Padmavathi Press regarding your wedding card enquiry. Is this a good time to speak for a minute?',
   systemInstruction:
@@ -419,6 +421,7 @@ export const PRIYA_AGENT: VoiceAgent = {
     askClarifyingQuestions: true,
     confirmBeforeActions: true,
     speakFirstOnConnect: true,
+    greetCallerByName: true,
   },
   tools: TOOL_LIBRARY.map((tool, index) => ({
     ...tool,

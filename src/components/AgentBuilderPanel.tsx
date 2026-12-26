@@ -565,6 +565,34 @@ export function AgentBuilderPanel({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label
+                      htmlFor="agent-known-caller-greeting"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Returning Caller Greeting (Optional)
+                    </label>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                      {(agent.knownCallerGreeting ?? '').length} chars
+                    </span>
+                  </div>
+                  <input
+                    id="agent-known-caller-greeting"
+                    type="text"
+                    disabled={isCallActive || agent.behavior.greetCallerByName === false}
+                    value={agent.knownCallerGreeting ?? ''}
+                    onChange={(e) =>
+                      updateField('knownCallerGreeting', e.target.value)
+                    }
+                    placeholder="Vanakkam {{name}}! Welcome back to Sri Padmavathi Press. How can I help you today?"
+                    className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:bg-slate-50 disabled:text-slate-500 transition-colors"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Use <span className="font-mono">{'{{name}}'}</span> to insert the caller&apos;s name automatically when their incoming number matches a lead (phone or WhatsApp, last 10 digits) on TeleCMI or SIP trunk calls.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
                       htmlFor="agent-outbound-greeting"
                       className="block text-xs font-medium text-slate-700"
                     >
@@ -639,6 +667,10 @@ export function AgentBuilderPanel({
                           key: 'confirmBeforeActions',
                           label: 'Confirm key details before running tools',
                         },
+                        {
+                          key: 'greetCallerByName',
+                          label: 'Look up incoming caller in Leads & greet by name',
+                        },
                       ] as const
                     ).map((item) => (
                       <label
@@ -648,7 +680,11 @@ export function AgentBuilderPanel({
                         <input
                           type="checkbox"
                           disabled={isCallActive}
-                          checked={agent.behavior[item.key]}
+                          checked={
+                            item.key === 'greetCallerByName'
+                              ? agent.behavior.greetCallerByName !== false
+                              : Boolean(agent.behavior[item.key])
+                          }
                           onChange={(e) =>
                             updateField('behavior', {
                               ...agent.behavior,

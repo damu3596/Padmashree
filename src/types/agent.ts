@@ -38,6 +38,7 @@ export interface AgentBehavior {
   askClarifyingQuestions: boolean;
   confirmBeforeActions: boolean;
   speakFirstOnConnect: boolean;
+  greetCallerByName?: boolean;
 }
 
 export interface VoiceAgent {
@@ -49,6 +50,7 @@ export interface VoiceAgent {
   model: LiveModelId;
   thinkingLevel: ThinkingLevelOption;
   openingGreeting: string;
+  knownCallerGreeting?: string;
   outboundGreeting?: string;
   systemInstruction: string;
   knowledgeNotes: string;
