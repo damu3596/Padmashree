@@ -16,6 +16,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   calculateCallCost,
@@ -23,6 +24,12 @@ import {
   formatTokens,
   formatUsd,
 } from '../lib/pricing';
+import {
+  attachAudioUnlockListener,
+  playRingtonePreview,
+  startLoopingRingtone,
+  stopLoopingRingtone,
+} from '../lib/ringtone';
 import {
   ActiveCallSnapshot,
   CallSessionRecord,
@@ -148,7 +155,8 @@ export function LiveOperationsView({
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
-  const alertedTransferIdsRef = useRef<Set<string>>(new Set());
+  const [silencedTransferIds, setSilencedTransferIds] = useState<string[]>([]);
+  const baseTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : 'Cadence');
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -263,36 +271,74 @@ export function LiveOperationsView({
     [activeCalls]
   );
 
-  // Subtle Web Audio API chime when a new transfer request enters the queue
+  // Attach one-time user-gesture audio unlock so incoming calls can ring clearly
   useEffect(() => {
-    if (!soundAlerts) return;
-    let shouldChime = false;
-    for (const c of transferRequests) {
-      if (!alertedTransferIdsRef.current.has(c.id)) {
-        alertedTransferIdsRef.current.add(c.id);
-        shouldChime = true;
-      }
+    attachAudioUnlockListener();
+    return () => {
+      stopLoopingRingtone();
+    };
+  }, []);
+
+  // Clean up silenced IDs once those transfer calls are answered or ended
+  useEffect(() => {
+    const activeTransferIds = new Set(transferRequests.map((c) => c.id));
+    setSilencedTransferIds((prev) => {
+      const next = prev.filter((id) => activeTransferIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [transferRequests]);
+
+  const unacknowledgedTransfers = useMemo(
+    () =>
+      transferRequests.filter(
+        (c) =>
+          !silencedTransferIds.includes(c.id) &&
+          !(softphoneSession?.mode === 'takeover' && softphoneSession.call.id === c.id)
+      ),
+    [transferRequests, silencedTransferIds, softphoneSession]
+  );
+
+  const isRinging = soundAlerts && unacknowledgedTransfers.length > 0;
+
+  // Continuous looping telephone ringtone until operator accepts, silences, or call ends
+  useEffect(() => {
+    if (isRinging) {
+      startLoopingRingtone();
+    } else {
+      stopLoopingRingtone();
     }
-    if (!shouldChime) return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(660, ctx.currentTime);
-      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.14);
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.46);
-      window.setTimeout(() => void ctx.close().catch(() => {}), 600);
-    } catch {
-      // browser autoplay policy may block chime until user gesture
+  }, [isRinging]);
+
+  // Flash browser tab title while a transfer is ringing so staff notice in other tabs
+  useEffect(() => {
+    if (unacknowledgedTransfers.length === 0) {
+      document.title = baseTitleRef.current;
+      return;
     }
-  }, [transferRequests, soundAlerts]);
+    let showAlert = true;
+    const count = unacknowledgedTransfers.length;
+    const tick = () => {
+      document.title = showAlert
+        ? `Incoming Transfer (${count}) — Cadence`
+        : baseTitleRef.current;
+      showAlert = !showAlert;
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      window.clearInterval(timer);
+      document.title = baseTitleRef.current;
+    };
+  }, [unacknowledgedTransfers.length]);
+
+  const handleSilenceAllTransfers = () => {
+    setSilencedTransferIds(transferRequests.map((c) => c.id));
+    stopLoopingRingtone();
+  };
+
+  const handleResumeRinging = () => {
+    setSilencedTransferIds([]);
+  };
 
   const handleOperatorNameChange = (value: string) => {
     setOperatorName(value);
@@ -686,12 +732,23 @@ export function LiveOperationsView({
               }`}
             >
               {soundAlerts ? (
-                <Bell className="w-3.5 h-3.5 text-[#2563EB]" />
+                <Bell className={`w-3.5 h-3.5 text-[#2563EB] ${isRinging ? 'animate-bounce' : ''}`} />
               ) : (
                 <BellOff className="w-3.5 h-3.5" />
               )}
-              {soundAlerts ? 'Alerts On' : 'Alerts Off'}
+              {soundAlerts ? (isRinging ? 'Ringing...' : 'Ring On') : 'Ring Off'}
             </button>
+            {soundAlerts && (
+              <button
+                type="button"
+                onClick={() => playRingtonePreview()}
+                title="Test ringtone sound"
+                className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Test
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void fetchSnapshot()}
@@ -771,16 +828,49 @@ export function LiveOperationsView({
             aria-label="Incoming transfer requests"
             className="bg-amber-50 border border-amber-300 rounded-lg overflow-hidden"
           >
-            <div className="px-6 py-3 border-b border-amber-200 flex items-center justify-between gap-3">
+            <div
+              className={`px-6 py-3 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3 ${
+                isRinging ? 'bg-amber-100/90' : ''
+              }`}
+            >
               <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse" />
+                <span
+                  className={`w-2.5 h-2.5 rounded-full bg-amber-600 ${
+                    isRinging ? 'animate-ping' : 'animate-pulse'
+                  }`}
+                />
                 <h3 className="text-sm font-semibold text-amber-950">
-                  Transfer Requests Waiting ({transferRequests.length})
+                  {isRinging
+                    ? `Incoming Transfer Ringing (${transferRequests.length})`
+                    : `Transfer Requests Waiting (${transferRequests.length})`}
                 </h3>
               </div>
-              <span className="text-xs text-amber-800">
-                Click Accept &amp; Take Over to speak live from your browser
-              </span>
+              <div className="flex items-center gap-2.5">
+                {soundAlerts && (
+                  isRinging ? (
+                    <button
+                      type="button"
+                      onClick={handleSilenceAllTransfers}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-amber-400 bg-white text-amber-900 hover:bg-amber-50 whitespace-nowrap"
+                    >
+                      <VolumeX className="w-3.5 h-3.5" />
+                      Silence Ring
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleResumeRinging}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-amber-300 bg-white text-amber-900 hover:bg-amber-50 whitespace-nowrap"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      Resume Ring
+                    </button>
+                  )
+                )}
+                <span className="text-xs text-amber-800 hidden sm:inline">
+                  Click Accept &amp; Take Over to stop ringing and answer
+                </span>
+              </div>
             </div>
             <div className="divide-y divide-amber-200/80">
               {transferRequests.map((call) => {
