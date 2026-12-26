@@ -26,6 +26,7 @@ const AS_TYPE_ERROR = 0xff;
 
 let activeChannels = 0;
 const pendingOutboundCalls = [];
+const inboundMetaByUuid = new Map();
 
 function timingSafeMatch(expected, provided) {
   const a = Buffer.from(String(expected));
@@ -176,6 +177,16 @@ const server = net.createServer((socket) => {
     } else {
       url.searchParams.set('direction', 'inbound');
       url.searchParams.set('callId', uuid);
+      const now = Date.now();
+      for (const [k, v] of inboundMetaByUuid.entries()) {
+        if (v.expiresAt < now) inboundMetaByUuid.delete(k);
+      }
+      const meta = inboundMetaByUuid.get(uuid.toLowerCase());
+      if (meta) {
+        inboundMetaByUuid.delete(uuid.toLowerCase());
+        if (meta.from) url.searchParams.set('from', meta.from);
+        if (meta.did) url.searchParams.set('did', meta.did);
+      }
     }
     const headers = {};
     if (SIP_BRIDGE_TOKEN) {
@@ -249,7 +260,7 @@ const controlServer = http.createServer((req, res) => {
     res.end(JSON.stringify(body));
   };
 
-  if (req.method !== 'POST' || req.url !== '/originate') {
+  if (req.method !== 'POST' || (req.url !== '/originate' && req.url !== '/inbound-meta')) {
     return respondJson(404, { error: 'Not found.' });
   }
   if (!verifyControlAuth(req)) {
@@ -264,6 +275,25 @@ const controlServer = http.createServer((req, res) => {
     }
   });
   req.on('end', async () => {
+    if (req.url === '/inbound-meta') {
+      try {
+        const parsed = JSON.parse(rawBody || '{}');
+        const uuid = String(parsed.uuid ?? '').trim().toLowerCase();
+        const from = String(parsed.from ?? '').replace(/[^\d]/g, '');
+        const did = String(parsed.did ?? '').replace(/[^\d]/g, '');
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) {
+          return respondJson(400, { error: 'Valid UUID is required.' });
+        }
+        inboundMetaByUuid.set(uuid, {
+          from: from.length >= 7 && from.length <= 15 ? from : '',
+          did: did.length >= 7 && did.length <= 15 ? did : '',
+          expiresAt: Date.now() + OUTBOUND_PENDING_TTL_MS,
+        });
+        return respondJson(200, { ok: true, uuid });
+      } catch {
+        return respondJson(400, { error: 'Invalid JSON payload.' });
+      }
+    }
     try {
       const parsed = JSON.parse(rawBody || '{}');
       const to = String(parsed.to ?? '').replace(/[^\d]/g, '');

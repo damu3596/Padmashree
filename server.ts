@@ -228,6 +228,11 @@ function buildSystemInstruction(agent: VoiceAgent): string {
       'Whenever the caller shares their name, phone number, or enquiry details during the call, call saveCrmLead live before the call ends (and update it if they add more details) so the lead is immediately saved in the dashboard and synced.'
     );
   }
+  if (agent.behavior?.greetCallerByName !== false) {
+    rules.push(
+      'If a caller asks whether you know their name/saved record or reads out their phone number, immediately call lookupCustomerLead with that phone number or name BEFORE asking them to repeat their name.'
+    );
+  }
   sections.push(`Voice Delivery Guidelines:\n- ${rules.join('\n- ')}`);
 
   if (agent.knowledgeNotes?.trim()) {
@@ -385,6 +390,28 @@ function buildFunctionDeclarations(
           },
         },
         required: ['query'],
+      },
+    });
+  }
+
+  if (!declarations.some((d) => d.name === 'lookupCustomerLead')) {
+    declarations.push({
+      name: 'lookupCustomerLead',
+      description:
+        'Look up a customer in the CRM Leads list by phone number, WhatsApp number, or customer name to retrieve their saved name and previous enquiry details.',
+      ...(isExtendedThinking ? { behavior: Behavior.NON_BLOCKING } : {}),
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          phoneNumber: {
+            type: Type.STRING,
+            description: 'Customer phone or WhatsApp number (digits only or with +91).',
+          },
+          customerName: {
+            type: Type.STRING,
+            description: 'Optional customer name if phone number is not provided.',
+          },
+        },
       },
     });
   }
@@ -770,6 +797,36 @@ async function executeAgentTool(
           referenceDetails: args.referenceDetails ?? '',
           messageId,
           sentAt: timestamp,
+        },
+      };
+    }
+    case 'lookupCustomerLead': {
+      const phoneInput = String(args.phoneNumber ?? ctx.callerPhone ?? '').trim();
+      const nameInput = String(args.customerName ?? '').trim();
+      const matched = findLeadByPhoneOrName(phoneInput, nameInput);
+      if (!matched) {
+        return {
+          capturedLead: null,
+          result: {
+            status: 'not_found',
+            searchedPhone: phoneInput ? `***${phoneInput.replace(/\D/g, '').slice(-4)}` : '',
+            message: 'No matching customer lead was found for this phone number or name.',
+          },
+        };
+      }
+      return {
+        capturedLead: null,
+        result: {
+          status: 'found',
+          customerName: matched.customerName,
+          phoneNumber: matched.phoneNumber,
+          whatsappNumber: matched.whatsappNumber,
+          preferredLanguage: matched.preferredLanguage,
+          pipelineStage: matched.pipelineStage,
+          productInterest: matched.productInterest,
+          quantity: matched.quantity,
+          location: matched.location,
+          summary: (matched.summary ?? '').slice(0, 240),
         },
       };
     }
@@ -1467,10 +1524,38 @@ async function startServer() {
       return res.status(401).json({ error: 'Unauthorized webhook token.' });
     }
 
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const query = req.query as Record<string, unknown>;
+    const pick = (...keys: string[]): string => {
+      for (const k of keys) {
+        const v = body[k] ?? query[k];
+        if (v !== undefined && v !== null && String(v).trim()) {
+          return String(v).trim();
+        }
+      }
+      return '';
+    };
+
+    const fromDigits = sanitizePhoneDigits(
+      pick('from', 'From', 'caller', 'caller_id', 'caller_id_number', 'caller_no', 'ani', 'cli', 'customer_number')
+    );
+    const toDigits = sanitizePhoneDigits(pick('to', 'To', 'called', 'did', 'destination'));
+    const callIdVal = pick('uuid', 'cmiuuid', 'call_id', 'CallUUID').slice(0, 80);
+
+    if (!fromDigits) {
+      console.warn(
+        '[TeleCMI Inbound] No caller number found in webhook. Keys:',
+        [...Object.keys(query), ...Object.keys(body)].join(', ') || 'none'
+      );
+    }
+
     const publicBaseUrl = resolvePublicBaseUrl(req);
     const wsBaseUrl = toWsBaseUrl(publicBaseUrl);
     const webhookToken = process.env.TELECMI_WEBHOOK_TOKEN?.trim();
     const qs = new URLSearchParams({ direction: 'inbound' });
+    if (fromDigits) qs.set('from', fromDigits);
+    if (toDigits) qs.set('to', toDigits);
+    if (callIdVal) qs.set('call_id', callIdVal);
     if (webhookToken) {
       qs.set('token', webhookToken);
     }
@@ -4491,13 +4576,29 @@ async function startServer() {
     );
     const telecmiSampleRate = rawRate === 8000 ? 8000 : 16000;
     const callId = String(
-      req.headers['call_id'] || sessionParam || `tcmi-${Date.now()}`
+      req.headers['call_id'] ||
+        parsedUrl.searchParams.get('call_id') ||
+        sessionParam ||
+        `tcmi-${Date.now()}`
     ).slice(0, 80);
-    const fromNumber = sanitizePhoneDigits(req.headers['from']) || 'Caller';
+    const eventMatch = telecmiCallLogs.find((c) => c.callId === callId && sanitizePhoneDigits(c.from).length >= 7);
+    const fromNumber =
+      sanitizePhoneDigits(
+        req.headers['from'] ||
+          req.headers['x-caller-id'] ||
+          req.headers['caller'] ||
+          req.headers['ani'] ||
+          parsedUrl.searchParams.get('from') ||
+          parsedUrl.searchParams.get('caller') ||
+          parsedUrl.searchParams.get('ani') ||
+          eventMatch?.from
+      ) || 'Caller';
     const toNumber =
-      sanitizePhoneDigits(req.headers['to']) ||
-      sanitizePhoneDigits(process.env.TELECMI_PHONE_NUMBER) ||
-      'TeleCMI Line';
+      sanitizePhoneDigits(
+        req.headers['to'] ||
+          parsedUrl.searchParams.get('to') ||
+          process.env.TELECMI_PHONE_NUMBER
+      ) || 'TeleCMI Line';
 
     const outboundEntry = sessionParam ? pendingOutboundAgents.get(sessionParam) : undefined;
     if (outboundEntry) {
@@ -4679,6 +4780,11 @@ async function startServer() {
         direction,
         direction === 'inbound' ? fromNumber : toNumber
       );
+      if (direction === 'inbound') {
+        console.log(
+          `[Inbound Caller] channel=telecmi from=${fromNumber.length >= 7 ? `***${fromNumber.slice(-4)}` : fromNumber} matched=${telecmiCallerCtx.matchedName ? 'yes' : 'no'} greetByName=${agent.behavior?.greetCallerByName !== false}`
+        );
+      }
       const telecmiSystemInstruction = telecmiCallerCtx.systemPromptAddon
         ? `${buildSystemInstruction(agent)}\n\n${telecmiCallerCtx.systemPromptAddon}`
         : buildSystemInstruction(agent);
@@ -4906,7 +5012,11 @@ async function startServer() {
     const direction: 'inbound' | 'outbound' =
       parsedUrl.searchParams.get('direction') === 'outbound' ? 'outbound' : 'inbound';
     const didParam = parsedUrl.searchParams.get('did') || parsedUrl.searchParams.get('to') || '';
-    const fromParam = parsedUrl.searchParams.get('from') || 'SIP Caller';
+    const fromParam =
+      parsedUrl.searchParams.get('from') ||
+      (req.headers['x-caller-id'] as string | undefined) ||
+      (req.headers['from'] as string | undefined) ||
+      'SIP Caller';
     const callIdParam =
       parsedUrl.searchParams.get('callId') ||
       `sip_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -5193,6 +5303,12 @@ async function startServer() {
         direction,
         direction === 'inbound' ? fromParam : didParam
       );
+      if (direction === 'inbound') {
+        const cleanSipDigits = sanitizePhoneDigits(fromParam);
+        console.log(
+          `[Inbound Caller] channel=sip from=${cleanSipDigits.length >= 7 ? `***${cleanSipDigits.slice(-4)}` : fromParam} matched=${sipCallerCtx.matchedName ? 'yes' : 'no'} greetByName=${agent.behavior?.greetCallerByName !== false}`
+        );
+      }
       const sipSystemInstruction = sipCallerCtx.systemPromptAddon
         ? `${buildSystemInstruction(agent)}\n\n${sipCallerCtx.systemPromptAddon}`
         : buildSystemInstruction(agent);
