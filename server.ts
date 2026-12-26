@@ -133,10 +133,12 @@ import {
   upsertSipDidNumber,
 } from './server/sipTrunkStore';
 import {
+  pcm16kToSipFrame,
   pcm24kToSipFrame,
   sipFrameBytesPer20ms,
   sipFrameToPcm16k,
 } from './server/sipCodec';
+import { LiveTakeoverRegistry } from './server/liveTakeover';
 import type {
   DatabaseEngineType,
   SipAudioCodec,
@@ -585,6 +587,7 @@ interface ToolExecutionContext {
   agentName: string;
   agentTools?: AgentTool[];
   googleAccessToken?: string | null;
+  onRequestTransfer?: (info: { department?: string; reason?: string }) => boolean;
 }
 
 async function executeAgentTool(
@@ -1184,15 +1187,42 @@ async function executeAgentTool(
         },
       });
       triggerBackgroundSync(lead, created);
+      const alertedLive =
+        ctx.onRequestTransfer?.({
+          department: String(args.department ?? 'Sales / Support'),
+          reason: String(args.reason ?? 'Caller requested human assistance'),
+        }) ?? false;
       return {
         capturedLead: lead,
         result: {
-          status: 'escalation_queued',
+          status: alertedLive ? 'transfer_alerted_live' : 'escalation_queued',
           escalationId,
           crmRecordId: lead.referenceCode,
           department: args.department ?? 'sales',
           savedToDashboard: true,
-          note: 'Priority callback request saved for the human team.',
+          note: alertedLive
+            ? 'Live transfer alert sent to staff on the Live Operations dashboard. Ask the caller to hold briefly while a team member joins — if nobody picks up shortly, offer a callback.'
+            : 'Priority callback request saved for the human team.',
+        },
+      };
+    }
+    case 'transferToHuman': {
+      const department = String(args.department ?? 'Sales').trim().slice(0, 60) || 'Sales';
+      const reason =
+        String(args.reason ?? 'Caller requested to speak with a human team member')
+          .trim()
+          .slice(0, 180) || 'Caller requested a human specialist';
+      const alertedLive = ctx.onRequestTransfer?.({ department, reason }) ?? false;
+      return {
+        capturedLead: null,
+        result: {
+          status: alertedLive ? 'transfer_alerted_live' : 'callback_needed',
+          department,
+          reason,
+          liveDashboardAlerted: alertedLive,
+          instruction: alertedLive
+            ? 'Tell the caller politely that you have alerted our live team on the dashboard right now and ask them to hold briefly while someone joins. If they prefer not to wait, offer a quick callback.'
+            : 'No live phone transfer operator is connected for this session. Politely offer to schedule a priority callback instead.',
         },
       };
     }
@@ -1280,8 +1310,19 @@ async function executeAgentTool(
             : null;
         const crmUnavailable = objData?.available === false || objData?.next_action === 'TRANSFER_TO_STAFF';
         const crmHasError = Boolean(objData?.error);
+        const alertedLiveOnCrm = crmUnavailable
+          ? ctx.onRequestTransfer?.({
+              department: 'Sales / Support',
+              reason:
+                typeof objData?.speech === 'string' && objData.speech.trim()
+                  ? objData.speech.trim().slice(0, 160)
+                  : `CRM requested staff handoff (${name})`,
+            }) ?? false
+          : false;
         const toolInstruction = crmUnavailable
-          ? 'Read the "speech" text naturally to the caller and let them know our team will call them back shortly (do not attempt a live transfer).'
+          ? alertedLiveOnCrm
+            ? 'Read the "speech" text naturally to the caller and let them know our live team has been alerted on the dashboard (and will also call back if needed).'
+            : 'Read the "speech" text naturally to the caller and let them know our team will call them back shortly (do not attempt a live transfer).'
           : crmHasError
           ? 'Ask the caller briefly for the missing or corrected detail mentioned in "error".'
           : typeof objData?.speech === 'string' && objData.speech.trim()
@@ -2503,6 +2544,10 @@ async function startServer() {
       id: boundTelecmiAgent.id,
       name: boundTelecmiAgent.name,
     }),
+  });
+
+  const liveTakeover = new LiveTakeoverRegistry((callId, patch) => {
+    liveOps.updateCall(callId, patch);
   });
 
   app.get('/api/operations/live', (_req, res) => {
@@ -4257,6 +4302,7 @@ async function startServer() {
   const telecmiWss = new WebSocketServer({ noServer: true });
   const sipTrunkWss = new WebSocketServer({ noServer: true });
   const opsWss = new WebSocketServer({ noServer: true });
+  const operatorWss = new WebSocketServer({ noServer: true });
 
   opsWss.on('connection', (opsWs: WebSocket) => {
     liveOps.addSubscriber(opsWs);
@@ -4265,6 +4311,32 @@ async function startServer() {
     });
     opsWs.on('error', () => {
       liveOps.removeSubscriber(opsWs);
+    });
+  });
+
+  operatorWss.on('connection', (operatorWs: WebSocket) => {
+    operatorWs.on('message', (data, isBinary) => {
+      if (isBinary) {
+        const buf = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
+        liveTakeover.handleOperatorBinaryAudio(operatorWs, buf);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
+        liveTakeover.handleOperatorControl(operatorWs, parsed);
+      } catch {
+        // ignore malformed control frame
+      }
+    });
+    operatorWs.on('close', () => {
+      liveTakeover.releaseOperatorSocket(operatorWs, 'disconnect');
+    });
+    operatorWs.on('error', () => {
+      liveTakeover.releaseOperatorSocket(operatorWs, 'disconnect');
     });
   });
 
@@ -4278,6 +4350,30 @@ async function startServer() {
     } else if (pathname === '/ws/ops') {
       opsWss.handleUpgrade(request, socket, head, (ws) => {
         opsWss.emit('connection', ws, request);
+      });
+    } else if (pathname === '/ws/operator') {
+      const origin = typeof request.headers.origin === 'string' ? request.headers.origin : '';
+      const host =
+        (typeof request.headers['x-forwarded-host'] === 'string'
+          ? request.headers['x-forwarded-host'].split(',')[0].trim()
+          : '') ||
+        (typeof request.headers.host === 'string' ? request.headers.host.trim() : '');
+      if (origin && host) {
+        try {
+          const originHost = new URL(origin).host;
+          if (originHost !== host) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        } catch {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+      operatorWss.handleUpgrade(request, socket, head, (ws) => {
+        operatorWss.emit('connection', ws, request);
       });
     } else if (pathname === '/ws/telecmi') {
       const configuredToken = process.env.TELECMI_WEBHOOK_TOKEN?.trim();
@@ -4873,6 +4969,9 @@ async function startServer() {
       toolCallCount: 0,
       lastUtterance: '',
       usage: createEmptyTokenUsage(),
+      controlMode: 'ai',
+      operatorName: null,
+      canTakeOver: true,
     });
 
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
@@ -4902,8 +5001,10 @@ async function startServer() {
         second: '2-digit',
       });
       const last = callLog.transcript[callLog.transcript.length - 1];
+      let latestEntry: TranscriptEntry;
       if (last && last.role === role && currentTurnRole === role) {
         last.text += text;
+        latestEntry = last;
       } else {
         currentTurnRole = role;
         const entry: TranscriptEntry = {
@@ -4913,7 +5014,9 @@ async function startServer() {
           timestamp: ts,
         };
         callLog.transcript.push(entry);
+        latestEntry = entry;
       }
+      liveTakeover.forwardTranscriptEntry(callLog.id, latestEntry);
       liveOps.updateCall(callLog.id, {
         activity: role === 'agent' ? 'speaking' : 'listening',
         turnCount: callLog.transcript.filter((e) => e.role !== 'tool').length,
@@ -4921,9 +5024,27 @@ async function startServer() {
       });
     };
 
+    const appendTelecmiSystemEvent = (text: string) => {
+      const entry: TranscriptEntry = {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: 'tool',
+        text,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        toolName: 'liveTakeover',
+      };
+      callLog.transcript.push(entry);
+      liveTakeover.forwardTranscriptEntry(callLog.id, entry);
+      liveOps.updateCall(callLog.id, { lastUtterance: text });
+    };
+
     const cleanupTelecmiBridge = (finalStatus: 'completed' | 'failed') => {
       if (isClosing) return;
       isClosing = true;
+      liveTakeover.unregisterCall(callLog.id);
       liveOps.unregisterCall(callLog.id);
       clearInterval(flushTimer);
       outboundPcmQueue = Buffer.alloc(0);
@@ -5007,6 +5128,41 @@ async function startServer() {
         direction,
         direction === 'inbound' ? fromNumber : toNumber
       );
+      liveOps.updateCall(callLog.id, {
+        callerName: telecmiCallerCtx.matchedName,
+      });
+      liveTakeover.registerCall({
+        callId: callLog.id,
+        agentName: agent.name,
+        callerPhone: direction === 'inbound' ? fromNumber : toNumber,
+        callerName: telecmiCallerCtx.matchedName,
+        channel: 'telecmi',
+        direction,
+        getTranscript: () => callLog.transcript,
+        appendSystemEvent: appendTelecmiSystemEvent,
+        pushOperatorPcm16k: (pcm16k) => {
+          telecmiRecorder.appendAgentPcm16k(pcm16k);
+          const encoded =
+            telecmiSampleRate === 16000
+              ? pcm16k
+              : resamplePcm16(pcm16k, 16000, telecmiSampleRate);
+          outboundPcmQueue = Buffer.concat([outboundPcmQueue, encoded]);
+        },
+        clearOutboundAudio: () => {
+          outboundPcmQueue = Buffer.alloc(0);
+        },
+        onHandBackToAi: () => {
+          if (isClosing || !liveSession) return;
+          try {
+            liveSession.sendRealtimeInput({
+              text: 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.',
+            });
+          } catch {
+            // ignore
+          }
+        },
+        hangUp: () => cleanupTelecmiBridge('completed'),
+      });
       if (direction === 'inbound') {
         console.log(
           `[Inbound Caller] channel=telecmi from=${fromNumber.length >= 7 ? `***${fromNumber.slice(-4)}` : fromNumber} crm=${telecmiCallerCtx.crmStatus} matched=${telecmiCallerCtx.matchedName ? 'yes' : 'no'} greetByName=${agent.behavior?.greetCallerByName !== false}`
@@ -5076,6 +5232,7 @@ async function startServer() {
 
             for (const part of content?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                if (liveTakeover.isHumanControlled(callLog.id)) continue;
                 usageTracker.markTurnActivity();
                 liveOps.updateCall(callLog.id, { activity: 'speaking' });
                 const pcm24k = Buffer.from(part.inlineData.data, 'base64');
@@ -5109,6 +5266,8 @@ async function startServer() {
                     agentId: agent.id,
                     agentName: agent.name,
                     agentTools: agent.tools,
+                    onRequestTransfer: (info) =>
+                      liveTakeover.requestTransfer(callLog.id, info),
                   });
 
                   callLog.transcript.push({
@@ -5181,7 +5340,7 @@ async function startServer() {
     }
 
     telecmiWs.on('message', (data, isBinary) => {
-      if (isClosing || !liveSession) return;
+      if (isClosing) return;
       try {
         if (isBinary) {
           const rawBuf = Buffer.isBuffer(data)
@@ -5189,6 +5348,11 @@ async function startServer() {
             : Buffer.from(data as ArrayBuffer);
           const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
           telecmiRecorder.appendCallerPcm16k(pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+            return;
+          }
+          if (!liveSession) return;
           liveSession.sendRealtimeInput({
             audio: {
               data: pcm16k.toString('base64'),
@@ -5204,6 +5368,11 @@ async function startServer() {
           const rawBuf = Buffer.from(parsed.audioContent, 'base64');
           const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
           telecmiRecorder.appendCallerPcm16k(pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+            return;
+          }
+          if (!liveSession) return;
           liveSession.sendRealtimeInput({
             audio: {
               data: pcm16k.toString('base64'),
@@ -5377,6 +5546,9 @@ async function startServer() {
       toolCallCount: 0,
       lastUtterance: `SIP Trunk (${codec.toUpperCase()}) connected on ${callLog.didNumber}`,
       usage: usageTracker.getTotal(),
+      controlMode: 'ai',
+      operatorName: null,
+      canTakeOver: true,
     });
 
     const appendSipTranscript = (role: 'user' | 'agent', text: string) => {
@@ -5387,22 +5559,44 @@ async function startServer() {
         second: '2-digit',
       });
       const last = callLog.transcript[callLog.transcript.length - 1];
+      let latestEntry: TranscriptEntry;
       if (last && last.role === role && currentTurnRole === role) {
         last.text += text;
+        latestEntry = last;
       } else {
         currentTurnRole = role;
-        callLog.transcript.push({
+        const entry: TranscriptEntry = {
           id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           role,
           text: text.trimStart(),
           timestamp: ts,
-        });
+        };
+        callLog.transcript.push(entry);
+        latestEntry = entry;
       }
+      liveTakeover.forwardTranscriptEntry(callLog.id, latestEntry);
       liveOps.updateCall(callLog.id, {
         activity: role === 'agent' ? 'speaking' : 'listening',
         turnCount: callLog.transcript.filter((e) => e.role !== 'tool').length,
         lastUtterance: callLog.transcript[callLog.transcript.length - 1]?.text ?? '',
       });
+    };
+
+    const appendSipSystemEvent = (text: string) => {
+      const entry: TranscriptEntry = {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: 'tool',
+        text,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+        toolName: 'liveTakeover',
+      };
+      callLog.transcript.push(entry);
+      liveTakeover.forwardTranscriptEntry(callLog.id, entry);
+      liveOps.updateCall(callLog.id, { lastUtterance: text });
     };
 
     // Pace encoded SIP audio frames every 20ms back to Indian Cloud Provider or SIP gateway
@@ -5457,6 +5651,7 @@ async function startServer() {
     const cleanupSipBridge = (finalStatus: 'completed' | 'failed') => {
       if (isClosing) return;
       isClosing = true;
+      liveTakeover.unregisterCall(callLog.id);
       clearInterval(paceTimer);
       clearInterval(telemetryFlushTimer);
       flushPacketTelemetry();
@@ -5532,6 +5727,48 @@ async function startServer() {
         direction,
         direction === 'inbound' ? fromParam : didParam
       );
+      liveOps.updateCall(callLog.id, {
+        callerName: sipCallerCtx.matchedName,
+      });
+      liveTakeover.registerCall({
+        callId: callLog.id,
+        agentName: agent.name,
+        callerPhone: direction === 'inbound' ? fromParam : didParam,
+        callerName: sipCallerCtx.matchedName,
+        channel: 'telecmi',
+        direction,
+        getTranscript: () => callLog.transcript,
+        appendSystemEvent: appendSipSystemEvent,
+        pushOperatorPcm16k: (pcm16k) => {
+          sipRecorder.appendAgentPcm16k(pcm16k);
+          const wireAudio = pcm16kToSipFrame(pcm16k, codec);
+          outboundQueue = Buffer.concat([outboundQueue, wireAudio]);
+        },
+        clearOutboundAudio: () => {
+          outboundQueue = Buffer.alloc(0);
+        },
+        onHandBackToAi: () => {
+          if (isClosing || !liveSession) return;
+          try {
+            liveSession.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.',
+                    },
+                  ],
+                },
+              ],
+              turnComplete: true,
+            });
+          } catch {
+            // ignore
+          }
+        },
+        hangUp: () => cleanupSipBridge('completed'),
+      });
       if (direction === 'inbound') {
         const cleanSipDigits = sanitizePhoneDigits(fromParam);
         console.log(
@@ -5600,6 +5837,7 @@ async function startServer() {
 
             for (const part of content?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                if (liveTakeover.isHumanControlled(callLog.id)) continue;
                 usageTracker.markTurnActivity();
                 liveOps.updateCall(callLog.id, { activity: 'speaking' });
                 const pcm24k = Buffer.from(part.inlineData.data, 'base64');
@@ -5630,6 +5868,8 @@ async function startServer() {
                     agentId: agent.id,
                     agentName: agent.name,
                     agentTools: agent.tools,
+                    onRequestTransfer: (info) =>
+                      liveTakeover.requestTransfer(callLog.id, info),
                   });
 
                   callLog.transcript.push({
@@ -5708,7 +5948,7 @@ async function startServer() {
     }
 
     sipWs.on('message', (data, isBinary) => {
-      if (isClosing || !liveSession) return;
+      if (isClosing) return;
       try {
         if (isBinary) {
           const rawBuf = Buffer.isBuffer(data)
@@ -5719,6 +5959,11 @@ async function startServer() {
           noteInboundAudioPacket();
           const pcm16k = sipFrameToPcm16k(rawBuf, codec);
           sipRecorder.appendCallerPcm16k(pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+            return;
+          }
+          if (!liveSession) return;
           liveSession.sendRealtimeInput({
             audio: {
               data: pcm16k.toString('base64'),
@@ -5759,6 +6004,11 @@ async function startServer() {
           noteInboundAudioPacket();
           const pcm16k = sipFrameToPcm16k(rawBuf, codec);
           sipRecorder.appendCallerPcm16k(pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+            return;
+          }
+          if (!liveSession) return;
           liveSession.sendRealtimeInput({
             audio: {
               data: pcm16k.toString('base64'),

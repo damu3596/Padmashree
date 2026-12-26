@@ -187,6 +187,8 @@ export interface TelecmiStatusResponse {
   recentCalls: TelecmiCallLog[];
 }
 
+export type CallControlMode = 'ai' | 'transfer_requested' | 'human';
+
 export interface ActiveCallSnapshot {
   id: string;
   channel: 'web' | 'telecmi';
@@ -204,6 +206,13 @@ export interface ActiveCallSnapshot {
   toolCallCount: number;
   lastUtterance: string;
   usage: TokenUsage;
+  controlMode?: CallControlMode;
+  operatorName?: string | null;
+  transferReason?: string | null;
+  transferDepartment?: string | null;
+  transferRequestedAt?: string | null;
+  callerName?: string | null;
+  canTakeOver?: boolean;
 }
 
 export interface TrafficPoint {

@@ -174,6 +174,25 @@ export function pcm24kToSipFrame(pcm24k: Buffer, codec: SipAudioCodec): Buffer {
 }
 
 /**
+ * Converts 16kHz 16-bit Linear PCM (from browser softphone microphone)
+ * into the SIP trunk's negotiated wire format.
+ */
+export function pcm16kToSipFrame(pcm16k: Buffer, codec: SipAudioCodec): Buffer {
+  if (codec === 'alaw') {
+    const pcm8k = resampleLinearPcm16(pcm16k, 16000, 8000);
+    return encodePcm16ToAlaw(pcm8k);
+  }
+  if (codec === 'ulaw') {
+    const pcm8k = resampleLinearPcm16(pcm16k, 16000, 8000);
+    return encodePcm16ToUlaw(pcm8k);
+  }
+  if (codec === 'pcm8') {
+    return resampleLinearPcm16(pcm16k, 16000, 8000);
+  }
+  return pcm16k;
+}
+
+/**
  * Bytes per 20ms audio packet for pacing RTP/AudioSocket frames smoothly.
  */
 export function sipFrameBytesPer20ms(codec: SipAudioCodec): number {

@@ -139,13 +139,26 @@ export class LiveOperationsTracker {
     patch: Partial<
       Pick<
         ActiveCallSnapshot,
-        'status' | 'activity' | 'turnCount' | 'toolCallCount' | 'lastUtterance' | 'usage'
+        | 'status'
+        | 'activity'
+        | 'turnCount'
+        | 'toolCallCount'
+        | 'lastUtterance'
+        | 'usage'
+        | 'controlMode'
+        | 'operatorName'
+        | 'transferReason'
+        | 'transferDepartment'
+        | 'transferRequestedAt'
+        | 'callerName'
+        | 'canTakeOver'
       >
     >
   ): void {
     const existing = this.activeCalls.get(callId);
     if (!existing) return;
 
+    let immediate = false;
     if (patch.status !== undefined) existing.status = patch.status;
     if (patch.activity !== undefined) existing.activity = patch.activity;
     if (patch.turnCount !== undefined) existing.turnCount = patch.turnCount;
@@ -156,8 +169,25 @@ export class LiveOperationsTracker {
     if (patch.usage !== undefined) {
       existing.usage = { ...patch.usage } as TokenUsage;
     }
+    if (patch.controlMode !== undefined && patch.controlMode !== existing.controlMode) {
+      existing.controlMode = patch.controlMode;
+      immediate = true;
+    }
+    if (patch.operatorName !== undefined) {
+      existing.operatorName = patch.operatorName;
+      immediate = true;
+    }
+    if (patch.transferReason !== undefined) existing.transferReason = patch.transferReason;
+    if (patch.transferDepartment !== undefined) {
+      existing.transferDepartment = patch.transferDepartment;
+    }
+    if (patch.transferRequestedAt !== undefined) {
+      existing.transferRequestedAt = patch.transferRequestedAt;
+    }
+    if (patch.callerName !== undefined) existing.callerName = patch.callerName;
+    if (patch.canTakeOver !== undefined) existing.canTakeOver = patch.canTakeOver;
 
-    this.scheduleBroadcast(false);
+    this.scheduleBroadcast(immediate);
   }
 
   public unregisterCall(callId: string): void {

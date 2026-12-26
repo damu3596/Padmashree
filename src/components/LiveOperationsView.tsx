@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Bell,
+  BellOff,
+  Headphones,
   Phone,
   PhoneCall,
   PhoneIncoming,
+  PhoneOff,
   PhoneOutgoing,
   RefreshCw,
   Volume2,
@@ -22,6 +26,7 @@ import {
   VoiceAgent,
 } from '../types/agent';
 import { AgentAvatar } from './AgentAvatar';
+import { OperatorSoftphoneDock } from './OperatorSoftphoneDock';
 
 interface LiveOperationsViewProps {
   agents: VoiceAgent[];
@@ -83,9 +88,20 @@ export function LiveOperationsView({
     null
   );
   const [hoveredHourIdx, setHoveredHourIdx] = useState<number | null>(null);
+  const [operatorName, setOperatorName] = useState<string>(() => {
+    try {
+      return localStorage.getItem('cadence_operator_name') || 'Staff';
+    } catch {
+      return 'Staff';
+    }
+  });
+  const [soundAlerts, setSoundAlerts] = useState(true);
+  const [takeoverCall, setTakeoverCall] = useState<ActiveCallSnapshot | null>(null);
+  const [confirmHangupId, setConfirmHangupId] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const alertedTransferIdsRef = useRef<Set<string>>(new Set());
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -164,6 +180,61 @@ export function LiveOperationsView({
   }, []);
 
   const activeCalls = snapshot?.activeCalls ?? [];
+  const transferRequests = useMemo(
+    () => activeCalls.filter((c) => c.controlMode === 'transfer_requested'),
+    [activeCalls]
+  );
+
+  // Subtle Web Audio API chime when a new transfer request enters the queue
+  useEffect(() => {
+    if (!soundAlerts) return;
+    let shouldChime = false;
+    for (const c of transferRequests) {
+      if (!alertedTransferIdsRef.current.has(c.id)) {
+        alertedTransferIdsRef.current.add(c.id);
+        shouldChime = true;
+      }
+    }
+    if (!shouldChime) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.46);
+      window.setTimeout(() => void ctx.close().catch(() => {}), 600);
+    } catch {
+      // browser autoplay policy may block chime until user gesture
+    }
+  }, [transferRequests, soundAlerts]);
+
+  const handleOperatorNameChange = (value: string) => {
+    setOperatorName(value);
+    try {
+      localStorage.setItem('cadence_operator_name', value);
+    } catch {
+      // ignore storage failure
+    }
+  };
+
+  const handleQuickHangUp = (callId: string) => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws/operator`);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ action: 'hangup', callId }));
+      window.setTimeout(() => ws.close(), 250);
+    };
+    ws.onerror = () => ws.close();
+    setConfirmHangupId(null);
+  };
 
   useEffect(() => {
     onActiveCallCountChange?.(activeCalls.length);
@@ -463,7 +534,36 @@ export function LiveOperationsView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-600">
+              <Headphones className="w-3.5 h-3.5 text-slate-400" />
+              <input
+                type="text"
+                aria-label="Operator display name"
+                value={operatorName}
+                onChange={(e) => handleOperatorNameChange(e.target.value)}
+                placeholder="Your name"
+                maxLength={40}
+                className="w-24 text-xs text-slate-900 font-medium focus:outline-none bg-transparent"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => setSoundAlerts((v) => !v)}
+              title={soundAlerts ? 'Mute transfer ring alert' : 'Enable transfer ring alert'}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                soundAlerts
+                  ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+              }`}
+            >
+              {soundAlerts ? (
+                <Bell className="w-3.5 h-3.5 text-[#2563EB]" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+              {soundAlerts ? 'Alerts On' : 'Alerts Off'}
+            </button>
             <button
               type="button"
               onClick={() => void fetchSnapshot()}
@@ -489,6 +589,77 @@ export function LiveOperationsView({
             </button>
           </div>
         </div>
+
+        {/* Active Browser Softphone Console */}
+        {takeoverCall && (
+          <OperatorSoftphoneDock
+            callId={takeoverCall.id}
+            operatorName={operatorName}
+            initialCallerPhone={
+              takeoverCall.direction === 'outbound' ? takeoverCall.to : takeoverCall.from
+            }
+            initialCallerName={takeoverCall.callerName}
+            initialAgentName={takeoverCall.agentName}
+            initialReason={takeoverCall.transferReason}
+            initialDepartment={takeoverCall.transferDepartment}
+            onClose={() => setTakeoverCall(null)}
+          />
+        )}
+
+        {/* Incoming Human Transfer Queue Alert Banner */}
+        {transferRequests.length > 0 && (
+          <section
+            aria-label="Incoming transfer requests"
+            className="bg-amber-50 border border-amber-300 rounded-lg overflow-hidden"
+          >
+            <div className="px-6 py-3 border-b border-amber-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse" />
+                <h3 className="text-sm font-semibold text-amber-950">
+                  Transfer Requests Waiting ({transferRequests.length})
+                </h3>
+              </div>
+              <span className="text-xs text-amber-800">
+                Click Accept &amp; Take Over to speak live from your browser
+              </span>
+            </div>
+            <div className="divide-y divide-amber-200/80">
+              {transferRequests.map((call) => {
+                const callerLabel = call.callerName
+                  ? `${call.callerName} (${call.direction === 'outbound' ? call.to : call.from})`
+                  : call.direction === 'outbound'
+                  ? call.to
+                  : call.from;
+                return (
+                  <div
+                    key={call.id}
+                    className="px-6 py-3.5 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 truncate">
+                        {callerLabel}{' '}
+                        <span className="font-normal text-slate-500">
+                          · {call.transferDepartment || 'Sales / Support'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-amber-900 mt-0.5 truncate">
+                        {call.transferReason || 'Caller requested a human specialist'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTakeoverCall(call)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Headphones className="w-3.5 h-3.5" />
+                      Accept &amp; Take Over
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* 4-Column Operational KPI Strip */}
         <section
@@ -1042,6 +1213,76 @@ export function LiveOperationsView({
                         <p className="text-xs text-slate-600 bg-[#F8F9FA] border border-slate-200 rounded-md px-3 py-2 truncate">
                           &ldquo;{call.lastUtterance}&rdquo;
                         </p>
+                      )}
+
+                      {call.canTakeOver && (
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-500">
+                            {call.controlMode === 'human' ? (
+                              <span className="text-[#2563EB]">
+                                Live with human operator: {call.operatorName || 'Staff'}
+                              </span>
+                            ) : call.controlMode === 'transfer_requested' ? (
+                              <span className="text-amber-700">
+                                Transfer requested ({call.transferDepartment || 'Sales / Support'})
+                              </span>
+                            ) : (
+                              <span>Handled by AI ({call.agentName})</span>
+                            )}
+                          </span>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {confirmHangupId === call.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmHangupId(null)}
+                                  className="px-2.5 py-1 text-[11px] rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickHangUp(call.id)}
+                                  className="px-2.5 py-1 text-[11px] font-medium rounded bg-[#DC2626] text-white hover:bg-red-700"
+                                >
+                                  Confirm End
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                {call.controlMode === 'human' && takeoverCall?.id !== call.id ? (
+                                  <span className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-500">
+                                    Owned by {call.operatorName || 'Staff'}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setTakeoverCall(call)}
+                                    className="inline-flex items-center gap-1 px-3 py-1 text-[11px] font-medium rounded bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                                  >
+                                    <Headphones className="w-3 h-3" />
+                                    {takeoverCall?.id === call.id
+                                      ? 'Open Console'
+                                      : call.controlMode === 'transfer_requested'
+                                      ? 'Accept Transfer'
+                                      : 'Take Over'}
+                                  </button>
+                                )}
+                                {call.controlMode !== 'human' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmHangupId(call.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-red-200 text-[#DC2626] hover:bg-red-50 transition-colors whitespace-nowrap"
+                                  >
+                                    <PhoneOff className="w-3 h-3" />
+                                    Hang Up
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
                       )}
                     </div>
                   ))}

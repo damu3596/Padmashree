@@ -1,0 +1,591 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Bot,
+  Headphones,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type { TranscriptEntry } from '../types/agent';
+
+interface OperatorSoftphoneDockProps {
+  callId: string;
+  operatorName: string;
+  initialCallerPhone: string;
+  initialCallerName?: string | null;
+  initialAgentName: string;
+  initialReason?: string | null;
+  initialDepartment?: string | null;
+  onClose: () => void;
+}
+
+type DockState = 'connecting' | 'live' | 'returned' | 'ended' | 'error';
+
+function downsampleFloatToInt16(
+  floatSamples: Float32Array,
+  fromRate: number,
+  toRate: number
+): Int16Array<ArrayBuffer> {
+  if (fromRate === toRate) {
+    const out = new Int16Array(floatSamples.length);
+    for (let i = 0; i < floatSamples.length; i++) {
+      const s = Math.max(-1, Math.min(1, floatSamples[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  const ratio = fromRate / toRate;
+  const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(floatSamples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) {
+      sum += floatSamples[j];
+    }
+    const avg = Math.max(-1, Math.min(1, sum / (end - start)));
+    out[i] = avg < 0 ? avg * 0x8000 : avg * 0x7fff;
+  }
+  return out;
+}
+
+function calcRmsLevel(int16: Int16Array): number {
+  if (int16.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < int16.length; i++) {
+    const norm = int16[i] / 32768;
+    sumSq += norm * norm;
+  }
+  return Math.min(100, Math.round(Math.sqrt(sumSq / int16.length) * 280));
+}
+
+function formatTimer(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function OperatorSoftphoneDock({
+  callId,
+  operatorName,
+  initialCallerPhone,
+  initialCallerName,
+  initialAgentName,
+  initialReason,
+  initialDepartment,
+  onClose,
+}: OperatorSoftphoneDockProps) {
+  const [dockState, setDockState] = useState<DockState>('connecting');
+  const [statusMessage, setStatusMessage] = useState<string>('Connecting to live call...');
+  const [micError, setMicError] = useState<string | null>(null);
+  const [muted, setMuted] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [micLevel, setMicLevel] = useState(0);
+  const [callerLevel, setCallerLevel] = useState(0);
+  const [callerPhone, setCallerPhone] = useState(initialCallerPhone);
+  const [callerName, setCallerName] = useState<string | null>(initialCallerName ?? null);
+  const [agentName, setAgentName] = useState(initialAgentName);
+  const [reason, setReason] = useState<string | null>(initialReason ?? null);
+  const [department, setDepartment] = useState<string | null>(initialDepartment ?? null);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [confirmHangup, setConfirmHangup] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const playbackCursorRef = useRef(0);
+  const mutedRef = useRef(false);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const levelDecayRef = useRef<number | null>(null);
+
+  mutedRef.current = muted;
+
+  const stopMedia = useCallback(() => {
+    try {
+      processorRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    processorRef.current = null;
+    try {
+      sourceNodeRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    sourceNodeRef.current = null;
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      micStreamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    playbackCursorRef.current = 0;
+    setMicLevel(0);
+    setCallerLevel(0);
+  }, []);
+
+  const playCallerPcm16k = useCallback((buffer: ArrayBuffer) => {
+    const ctx = audioCtxRef.current;
+    if (!ctx || buffer.byteLength < 2) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    const int16 = new Int16Array(buffer);
+    setCallerLevel(calcRmsLevel(int16));
+
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) {
+      float32[i] = int16[i] / 32768;
+    }
+
+    const audioBuffer = ctx.createBuffer(1, float32.length, 16000);
+    audioBuffer.copyToChannel(float32, 0);
+
+    const node = ctx.createBufferSource();
+    node.buffer = audioBuffer;
+    node.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const startAt = Math.max(now + 0.015, playbackCursorRef.current);
+    // Prevent runaway latency if audio fell behind
+    const cappedStart = startAt > now + 0.4 ? now + 0.02 : startAt;
+    node.start(cappedStart);
+    playbackCursorRef.current = cappedStart + audioBuffer.duration;
+  }, []);
+
+  const startBrowserAudio = useCallback(async (ws: WebSocket) => {
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicError(
+          'Microphone requires HTTPS (or localhost). You can still read the transcript and hear audio — enable HTTPS on your VPS domain to speak.'
+        );
+        return;
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      micStreamRef.current = stream;
+
+      const source = ctx.createMediaStreamSource(stream);
+      sourceNodeRef.current = source;
+
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
+      processorRef.current = processor;
+
+      processor.onaudioprocess = (event) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const input = event.inputBuffer.getChannelData(0);
+        const pcm16 = downsampleFloatToInt16(input, ctx.sampleRate, 16000);
+        if (mutedRef.current) {
+          setMicLevel(0);
+          return;
+        }
+        setMicLevel(calcRmsLevel(pcm16));
+        ws.send(pcm16.buffer);
+      };
+
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      setMicError(null);
+    } catch (err) {
+      setMicError(
+        err instanceof Error
+          ? `Mic unavailable: ${err.message}. Check browser mic permission (HTTPS required on VPS).`
+          : 'Unable to access microphone. Check browser permissions.'
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws/operator`);
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      if (!active) return;
+      ws.send(
+        JSON.stringify({
+          action: 'takeover',
+          callId,
+          operatorName: operatorName.trim() || 'Staff Operator',
+        })
+      );
+    };
+
+    ws.onmessage = (event) => {
+      if (!active) return;
+      if (event.data instanceof ArrayBuffer) {
+        playCallerPcm16k(event.data);
+        return;
+      }
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          type?: string;
+          message?: string;
+          callerPhone?: string;
+          callerName?: string | null;
+          agentName?: string;
+          transferDepartment?: string | null;
+          transferReason?: string | null;
+          transcript?: TranscriptEntry[];
+          entry?: TranscriptEntry;
+          muted?: boolean;
+        };
+
+        if (msg.type === 'takeover_confirmed') {
+          setDockState('live');
+          setStatusMessage('You are live with the caller — AI is paused.');
+          if (msg.callerPhone) setCallerPhone(msg.callerPhone);
+          if (msg.callerName !== undefined) setCallerName(msg.callerName);
+          if (msg.agentName) setAgentName(msg.agentName);
+          if (msg.transferDepartment !== undefined) setDepartment(msg.transferDepartment);
+          if (msg.transferReason !== undefined) setReason(msg.transferReason);
+          if (Array.isArray(msg.transcript)) setTranscript(msg.transcript);
+          void startBrowserAudio(ws);
+        } else if (msg.type === 'transcript_entry' && msg.entry) {
+          const incoming = msg.entry;
+          setTranscript((prev) => {
+            const idx = prev.findIndex((item) => item.id === incoming.id);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = incoming;
+              return copy;
+            }
+            return [...prev.slice(-79), incoming];
+          });
+        } else if (msg.type === 'mute_updated') {
+          setMuted(Boolean(msg.muted));
+        } else if (msg.type === 'returned_to_ai') {
+          stopMedia();
+          setDockState('returned');
+          setStatusMessage(`Call handed back to ${agentName}.`);
+        } else if (msg.type === 'call_ended') {
+          stopMedia();
+          setDockState('ended');
+          setStatusMessage('The call has ended and the recording is saved.');
+        } else if (msg.type === 'operator_error') {
+          stopMedia();
+          setDockState('error');
+          setStatusMessage(msg.message || 'Unable to take over this call.');
+        }
+      } catch {
+        // ignore malformed control message
+      }
+    };
+
+    ws.onclose = () => {
+      if (!active) return;
+      stopMedia();
+      setDockState((prev) => (prev === 'live' || prev === 'connecting' ? 'ended' : prev));
+    };
+
+    ws.onerror = () => {
+      if (!active) return;
+      setDockState('error');
+      setStatusMessage('WebSocket connection error while joining call.');
+    };
+
+    return () => {
+      active = false;
+      stopMedia();
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+      wsRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [callId]);
+
+  useEffect(() => {
+    if (dockState !== 'live') return;
+    const t = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [dockState]);
+
+  useEffect(() => {
+    levelDecayRef.current = window.setInterval(() => {
+      setCallerLevel((v) => (v > 4 ? Math.max(0, v - 14) : 0));
+    }, 120);
+    return () => {
+      if (levelDecayRef.current !== null) window.clearInterval(levelDecayRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [transcript.length]);
+
+  const handleToggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'mute', callId, muted: next }));
+    }
+  };
+
+  const handleHandBack = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'handback', callId }));
+    } else {
+      onClose();
+    }
+  };
+
+  const handleHangUp = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'hangup', callId }));
+    }
+    setConfirmHangup(false);
+  };
+
+  return (
+    <section
+      aria-label="Live operator softphone console"
+      className="bg-white border-2 border-[#2563EB] rounded-lg overflow-hidden shadow-sm"
+    >
+      <div className="px-6 py-3.5 bg-blue-50/70 border-b border-blue-100 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-full bg-[#2563EB] text-white flex items-center justify-center shrink-0">
+            <Headphones className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+              <span>{callerName ? `${callerName} (${callerPhone})` : callerPhone || 'Live Caller'}</span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full ${
+                  dockState === 'live'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : dockState === 'error'
+                    ? 'bg-red-100 text-red-800'
+                    : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                {dockState === 'live' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                )}
+                {dockState === 'live'
+                  ? 'Live with you'
+                  : dockState === 'connecting'
+                  ? 'Joining...'
+                  : dockState === 'returned'
+                  ? 'Returned to AI'
+                  : dockState === 'ended'
+                  ? 'Call ended'
+                  : 'Error'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600 truncate mt-0.5">
+              {department ? `${department} · ` : ''}
+              {reason || statusMessage}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="text-sm font-mono tabular-nums font-semibold text-slate-900">
+            {formatTimer(elapsedSec)}
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close softphone console"
+            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-white/70"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Left: Audio controls & level meters */}
+        <div className="lg:col-span-5 space-y-4">
+          {micError && (
+            <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>{micError}</span>
+            </div>
+          )}
+
+          <div className="space-y-3 bg-[#F8F9FA] border border-slate-200 rounded-md p-3.5">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                <span className="inline-flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-[#16A34A]" />
+                  Caller Audio
+                </span>
+                <span className="font-mono text-slate-400">{callerLevel}%</span>
+              </div>
+              <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#16A34A] transition-all duration-100"
+                  style={{ width: `${callerLevel}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                <span className="inline-flex items-center gap-1.5">
+                  {muted ? (
+                    <MicOff className="w-3.5 h-3.5 text-[#DC2626]" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-[#2563EB]" />
+                  )}
+                  Your Mic ({muted ? 'Muted' : 'Live'})
+                </span>
+                <span className="font-mono text-slate-400">{micLevel}%</span>
+              </div>
+              <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-100 ${
+                    muted ? 'bg-slate-400' : 'bg-[#2563EB]'
+                  }`}
+                  style={{ width: `${micLevel}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {dockState === 'live' ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors ${
+                    muted
+                      ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                      : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                  }`}
+                >
+                  {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  {muted ? 'Unmute Mic' : 'Mute Mic'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleHandBack}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100 transition-colors"
+                >
+                  <Bot className="w-3.5 h-3.5" />
+                  Hand Back to AI
+                </button>
+              </div>
+
+              {confirmHangup ? (
+                <div className="flex items-center justify-between gap-2 p-2 rounded-md bg-red-50 border border-red-200">
+                  <span className="text-xs text-red-900 font-medium">End this live call?</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmHangup(false)}
+                      className="px-2.5 py-1 text-xs rounded border border-slate-200 bg-white text-slate-700"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleHangUp}
+                      className="px-2.5 py-1 text-xs font-medium rounded bg-[#DC2626] text-white hover:bg-red-700"
+                    >
+                      End Now
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmHangup(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#DC2626] text-white hover:bg-red-700 transition-colors"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  Hang Up Call
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full px-3 py-2 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            >
+              Close Console
+            </button>
+          )}
+        </div>
+
+        {/* Right: Live transcript handoff */}
+        <div className="lg:col-span-7 flex flex-col border border-slate-200 rounded-md overflow-hidden bg-[#F8F9FA]">
+          <div className="px-3.5 py-2 border-b border-slate-200 bg-white flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-700">
+              Conversation Context &amp; Live Log
+            </span>
+            <span className="text-[11px] font-mono text-slate-400">
+              {transcript.length} events
+            </span>
+          </div>
+          <div className="p-3 space-y-2 max-h-52 overflow-y-auto text-xs">
+            {transcript.length === 0 ? (
+              <p className="text-slate-400 text-center py-6">
+                No transcript captured yet for this call.
+              </p>
+            ) : (
+              transcript.map((item) => (
+                <div
+                  key={item.id}
+                  className={`rounded px-2.5 py-1.5 ${
+                    item.role === 'user'
+                      ? 'bg-white border border-slate-200 text-slate-900'
+                      : item.role === 'agent'
+                      ? 'bg-blue-50 border border-blue-100 text-slate-900'
+                      : 'bg-slate-100 text-slate-600 italic'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-0.5">
+                    <span>
+                      {item.role === 'user'
+                        ? callerName || 'Caller'
+                        : item.role === 'agent'
+                        ? agentName
+                        : 'System'}
+                    </span>
+                    <span className="font-mono font-normal">{item.timestamp}</span>
+                  </div>
+                  <p className="leading-relaxed whitespace-pre-wrap">{item.text}</p>
+                </div>
+              ))
+            )}
+            <div ref={transcriptEndRef} />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
