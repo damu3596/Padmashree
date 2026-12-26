@@ -141,6 +141,59 @@ async function sendHeartbeat() {
   }
 }
 
+async function lookupAsteriskCallerId(uuid) {
+  try {
+    const { stdout } = await execFileAsync('asterisk', ['-rx', 'core show channels concise'], {
+      timeout: 2500,
+    });
+    const lines = String(stdout || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const targetUuid = String(uuid || '').toLowerCase();
+    const pjsipCallers = [];
+
+    for (const line of lines) {
+      // Asterisk concise format:
+      // Channel!Context!Exten!Prio!State!App!Data!CallerID!Account!Peer!AMA!Duration!BridgeID!UniqueID
+      const fields = line.split('!');
+      if (fields.length < 8) continue;
+      const channel = fields[0] || '';
+      const app = (fields[5] || '').toLowerCase();
+      const data = (fields[6] || '').toLowerCase();
+      const callerDigits = String(fields[7] || '').replace(/[^\d]/g, '');
+
+      if (
+        targetUuid &&
+        app === 'audiosocket' &&
+        data.includes(targetUuid) &&
+        callerDigits.length >= 7 &&
+        callerDigits.length <= 15
+      ) {
+        return { from: callerDigits, source: 'audiosocket-uuid' };
+      }
+
+      if (
+        channel.startsWith('PJSIP/') &&
+        callerDigits.length >= 7 &&
+        callerDigits.length <= 15
+      ) {
+        pjsipCallers.push(callerDigits);
+      }
+    }
+
+    // Fallback when AudioSocket runs over a Local/ channel with empty CallerID
+    if (pjsipCallers.length === 1) {
+      return { from: pjsipCallers[0], source: 'pjsip-single-channel' };
+    }
+    return { from: '', source: pjsipCallers.length > 1 ? 'ambiguous-multi-call' : 'not-found' };
+  } catch (err) {
+    console.warn('[sip-bridge] CallerID lookup failed:', err instanceof Error ? err.message : err);
+    return { from: '', source: 'error' };
+  }
+}
+
 const server = net.createServer((socket) => {
   activeChannels += 1;
   let rxBuffer = Buffer.alloc(0);
@@ -161,7 +214,7 @@ const server = net.createServer((socket) => {
     console.log(`[sip-bridge] Call closed (${callUuid || 'unknown'}), active=${activeChannels}`);
   };
 
-  const openBridgeWs = (uuid) => {
+  const openBridgeWs = async (uuid) => {
     const pendingOutbound = claimPendingOutboundCall();
     const url = new URL(CADENCE_WS_URL);
     url.searchParams.set('codec', 'pcm8');
@@ -186,8 +239,21 @@ const server = net.createServer((socket) => {
         inboundMetaByUuid.delete(uuid.toLowerCase());
         if (meta.from) url.searchParams.set('from', meta.from);
         if (meta.did) url.searchParams.set('did', meta.did);
+        console.log(
+          `[sip-bridge] Inbound CallerID from /inbound-meta: ${meta.from ? `***${meta.from.slice(-4)}` : 'none'}`
+        );
+      } else {
+        const looked = await lookupAsteriskCallerId(uuid);
+        if (closed) return;
+        if (looked.from) {
+          url.searchParams.set('from', looked.from);
+        }
+        console.log(
+          `[sip-bridge] Inbound CallerID auto-lookup (${looked.source}): ${looked.from ? `***${looked.from.slice(-4)}` : 'none'}`
+        );
       }
     }
+    if (closed) return;
     const headers = {};
     if (SIP_BRIDGE_TOKEN) {
       headers['X-SIP-Bridge-Token'] = SIP_BRIDGE_TOKEN;
