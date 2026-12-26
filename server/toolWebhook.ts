@@ -1,8 +1,14 @@
-import type { AgentTool, AgentToolWebhookConfig, ToolWebhookMethod } from '../src/types/agent';
+import type {
+  AgentTool,
+  AgentToolWebhookConfig,
+  ToolWebhookBodyFormat,
+  ToolWebhookMethod,
+} from '../src/types/agent';
 import { validateSafeWebhookUrl } from './leadSync';
 
 const ALLOWED_ENV_VAR_RE = /^(CALCULATOR|TOOL_API|ESTIMATOR|EXT_API)_[A-Z0-9_]{1,52}$/;
 const VALID_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
+const VALID_BODY_FIELD_RE = /^[A-Za-z0-9_]{1,48}$/;
 const FORBIDDEN_HEADERS = new Set([
   'host',
   'content-length',
@@ -33,9 +39,14 @@ export function sanitizeToolWebhookConfig(raw: unknown): AgentToolWebhookConfig 
   if (!url) return undefined;
 
   const method: ToolWebhookMethod = obj.method === 'GET' ? 'GET' : 'POST';
+  const bodyFormat: ToolWebhookBodyFormat = obj.bodyFormat === 'form' ? 'form' : 'json';
   const authHeaderName =
     typeof obj.authHeaderName === 'string'
       ? obj.authHeaderName.trim().slice(0, 64)
+      : undefined;
+  const authBodyField =
+    typeof obj.authBodyField === 'string'
+      ? obj.authBodyField.trim().replace(/[^A-Za-z0-9_]/g, '').slice(0, 48)
       : undefined;
   const authEnvVar =
     typeof obj.authEnvVar === 'string'
@@ -45,7 +56,9 @@ export function sanitizeToolWebhookConfig(raw: unknown): AgentToolWebhookConfig 
   return {
     url,
     method,
+    ...(bodyFormat === 'form' ? { bodyFormat } : {}),
     ...(authHeaderName ? { authHeaderName } : {}),
+    ...(authBodyField ? { authBodyField } : {}),
     ...(authEnvVar ? { authEnvVar } : {}),
     timeoutMs: clampWebhookTimeout(obj.timeoutMs),
   };
@@ -82,7 +95,7 @@ export function sanitizeAgentTools(raw: unknown): AgentTool[] {
                 type: pType,
                 description:
                   typeof pr.description === 'string'
-                    ? pr.description.trim().slice(0, 300)
+                    ? pr.description.trim().slice(0, 600)
                     : '',
                 required: Boolean(pr.required),
               };
@@ -98,7 +111,7 @@ export function sanitizeAgentTools(raw: unknown): AgentTool[] {
             : `tool-${Date.now()}-${idx}`,
         name,
         description:
-          typeof t.description === 'string' ? t.description.trim().slice(0, 500) : '',
+          typeof t.description === 'string' ? t.description.trim().slice(0, 1800) : '',
         enabled: t.enabled !== false,
         parameters: params,
         ...(webhook ? { webhook } : {}),
@@ -181,42 +194,64 @@ export async function executeExternalToolWebhook(
     'User-Agent': 'Cadence-Voice-Tool/1.0',
   };
 
-  if (config.authHeaderName || config.authEnvVar) {
-    const headerName = (config.authHeaderName || 'Authorization').trim();
-    if (!VALID_HEADER_NAME_RE.test(headerName) || FORBIDDEN_HEADERS.has(headerName.toLowerCase())) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: `Unsupported auth header name "${headerName}". Use Authorization or a custom header like X-API-Key.`,
-      };
-    }
+  const authBodyField = config.authBodyField?.trim() || '';
+  const authHeaderName = config.authHeaderName?.trim() || '';
+  const authEnvVar = (config.authEnvVar || '').trim().toUpperCase();
+  let secretValue = '';
 
-    const envVarName = (config.authEnvVar || '').trim().toUpperCase();
-    if (!ALLOWED_ENV_VAR_RE.test(envVarName)) {
+  const redactSecret = (text: string): string => {
+    if (!secretValue || secretValue.length < 4 || !text) return text;
+    return text.split(secretValue).join('[REDACTED]');
+  };
+
+  if (authHeaderName || authBodyField || authEnvVar) {
+    if (!ALLOWED_ENV_VAR_RE.test(authEnvVar)) {
       return {
         ok: false,
         latencyMs: Date.now() - startedAt,
         error:
-          'Auth env variable name must start with CALCULATOR_, TOOL_API_, ESTIMATOR_, or EXT_API_ (for example CALCULATOR_API_KEY).',
+          'Auth env variable name must start with CALCULATOR_, TOOL_API_, ESTIMATOR_, or EXT_API_ (for example EXT_API_PADMASHREE_CRM_KEY).',
       };
     }
 
-    const secretValue = process.env[envVarName]?.trim();
+    secretValue = process.env[authEnvVar]?.trim() || '';
     if (!secretValue) {
       return {
         ok: false,
         latencyMs: Date.now() - startedAt,
-        error: `Server environment variable ${envVarName} is not set yet. Add it in .env / Settings > Secrets.`,
+        error: `Server environment variable ${authEnvVar} is not set yet. Add it in .env / Settings > Secrets.`,
       };
     }
 
-    headers[headerName] =
-      headerName.toLowerCase() === 'authorization' && !/^(Bearer|Basic)\s+/i.test(secretValue)
-        ? `Bearer ${secretValue}`
-        : secretValue;
+    if (authBodyField) {
+      if (!VALID_BODY_FIELD_RE.test(authBodyField)) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          error: `Unsupported auth body field name "${authBodyField}". Use letters, numbers, or underscores (for example key).`,
+        };
+      }
+    }
+
+    if (authHeaderName || !authBodyField) {
+      const headerName = authHeaderName || 'Authorization';
+      if (!VALID_HEADER_NAME_RE.test(headerName) || FORBIDDEN_HEADERS.has(headerName.toLowerCase())) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          error: `Unsupported auth header name "${headerName}". Use Authorization or a custom header like X-API-Key.`,
+        };
+      }
+
+      headers[headerName] =
+        headerName.toLowerCase() === 'authorization' && !/^(Bearer|Basic)\s+/i.test(secretValue)
+          ? `Bearer ${secretValue}`
+          : secretValue;
+    }
   }
 
   const method: ToolWebhookMethod = config.method === 'GET' ? 'GET' : 'POST';
+  const bodyFormat: ToolWebhookBodyFormat = config.bodyFormat === 'form' ? 'form' : 'json';
   const fetchInit: RequestInit = {
     method,
     headers,
@@ -226,19 +261,43 @@ export async function executeExternalToolWebhook(
 
   if (method === 'GET') {
     for (const [key, value] of Object.entries(args)) {
-      if (value === undefined || value === null) continue;
+      if (value === undefined || value === null || value === '') continue;
+      if (authBodyField && key === authBodyField) continue;
       if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
         targetUrl.searchParams.set(key, String(value));
       }
     }
+    if (authBodyField && secretValue) {
+      targetUrl.searchParams.set(authBodyField, secretValue);
+    }
   } else {
-    headers['Content-Type'] = 'application/json';
-    const cleanedArgs: Record<string, unknown> = {};
+    const cleanedArgs: Record<string, string | number | boolean | Record<string, unknown> | unknown[]> = {};
     for (const [key, value] of Object.entries(args)) {
       if (value === undefined || value === null || value === '') continue;
-      cleanedArgs[key] = value;
+      if (authBodyField && key === authBodyField) continue;
+      if (
+        typeof value === 'string' ||
+        typeof value === 'number' ||
+        typeof value === 'boolean' ||
+        typeof value === 'object'
+      ) {
+        cleanedArgs[key] = value as string | number | boolean | Record<string, unknown> | unknown[];
+      }
     }
-    fetchInit.body = JSON.stringify(cleanedArgs);
+    if (authBodyField && secretValue) {
+      cleanedArgs[authBodyField] = secretValue;
+    }
+    if (bodyFormat === 'form') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      const formParams = new URLSearchParams();
+      for (const [key, value] of Object.entries(cleanedArgs)) {
+        formParams.set(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+      }
+      fetchInit.body = formParams.toString();
+    } else {
+      headers['Content-Type'] = 'application/json';
+      fetchInit.body = JSON.stringify(cleanedArgs);
+    }
   }
 
   try {
@@ -285,7 +344,7 @@ export async function executeExternalToolWebhook(
         statusCode: response.status,
         latencyMs,
         data: parsedData,
-        responsePreview: rawBody.slice(0, 400),
+        responsePreview: redactSecret(rawBody.slice(0, 400)),
         error: `External API returned HTTP ${response.status}.`,
       };
     }
@@ -295,7 +354,7 @@ export async function executeExternalToolWebhook(
         ok: false,
         statusCode: response.status,
         latencyMs,
-        responsePreview: rawBody.slice(0, 300),
+        responsePreview: redactSecret(rawBody.slice(0, 300)),
         error: 'Endpoint returned an HTML page instead of JSON. Point this tool to the REST API endpoint URL (for example /api/quote).',
       };
     }
@@ -305,7 +364,7 @@ export async function executeExternalToolWebhook(
       statusCode: response.status,
       latencyMs,
       data: parsedData,
-      responsePreview: rawBody.slice(0, 500),
+      responsePreview: redactSecret(rawBody.slice(0, 500)),
     };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
@@ -317,7 +376,7 @@ export async function executeExternalToolWebhook(
       error: isTimeout
         ? `External API timed out after ${timeoutMs}ms.`
         : err instanceof Error
-        ? `Unable to reach external API: ${err.message}`
+        ? redactSecret(`Unable to reach external API: ${err.message}`)
         : 'Unable to reach external API.',
     };
   }

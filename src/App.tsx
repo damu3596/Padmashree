@@ -66,6 +66,18 @@ function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
     changed = true;
   }
 
+  const freshQuotationTool = PRIYA_AGENT.tools.find((t) => t.name === 'quotation');
+  if (freshQuotationTool && !nextTools.some((t) => t.name === 'quotation')) {
+    nextTools.unshift(freshQuotationTool);
+    changed = true;
+  }
+
+  const freshCustomerLookupTool = PRIYA_AGENT.tools.find((t) => t.name === 'customer_lookup');
+  if (freshCustomerLookupTool && !nextTools.some((t) => t.name === 'customer_lookup')) {
+    nextTools.unshift(freshCustomerLookupTool);
+    changed = true;
+  }
+
   return changed ? { ...agent, tools: nextTools } : agent;
 }
 

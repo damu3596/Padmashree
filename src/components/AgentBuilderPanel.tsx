@@ -21,6 +21,7 @@ import {
   LiveModelId,
   ThinkingLevelOption,
   ToolParameter,
+  ToolWebhookBodyFormat,
   ToolWebhookMethod,
   VoiceAgent,
   VoiceName,
@@ -81,7 +82,9 @@ export function AgentBuilderPanel({
   const [newToolWebhookEnabled, setNewToolWebhookEnabled] = useState(false);
   const [newToolWebhookUrl, setNewToolWebhookUrl] = useState('');
   const [newToolWebhookMethod, setNewToolWebhookMethod] = useState<ToolWebhookMethod>('POST');
+  const [newToolBodyFormat, setNewToolBodyFormat] = useState<ToolWebhookBodyFormat>('json');
   const [newToolAuthHeader, setNewToolAuthHeader] = useState('');
+  const [newToolAuthBodyField, setNewToolAuthBodyField] = useState('');
   const [newToolAuthEnvVar, setNewToolAuthEnvVar] = useState('');
   const [newToolTimeoutMs, setNewToolTimeoutMs] = useState(5000);
 
@@ -252,7 +255,11 @@ export function AgentBuilderPanel({
         ? {
             url: trimmedWebhookUrl,
             method: newToolWebhookMethod,
+            ...(newToolBodyFormat === 'form' ? { bodyFormat: 'form' } : {}),
             ...(newToolAuthHeader.trim() ? { authHeaderName: newToolAuthHeader.trim() } : {}),
+            ...(newToolAuthBodyField.trim()
+              ? { authBodyField: newToolAuthBodyField.trim().replace(/[^A-Za-z0-9_]/g, '') }
+              : {}),
             ...(newToolAuthEnvVar.trim()
               ? { authEnvVar: newToolAuthEnvVar.trim().toUpperCase() }
               : {}),
@@ -281,7 +288,9 @@ export function AgentBuilderPanel({
     setNewToolWebhookEnabled(false);
     setNewToolWebhookUrl('');
     setNewToolWebhookMethod('POST');
+    setNewToolBodyFormat('json');
     setNewToolAuthHeader('');
+    setNewToolAuthBodyField('');
     setNewToolAuthEnvVar('');
     setNewToolTimeoutMs(5000);
     setShowCustomToolForm(false);
@@ -307,8 +316,16 @@ export function AgentBuilderPanel({
             side: 'Single',
             copies: 2000,
           }
+        : tool.name === 'customer_lookup'
+        ? { mobile: '9999999999' }
+        : tool.name === 'quotation'
+        ? { action: 'options' }
         : {};
-    if (tool.name !== 'calculatePrintQuote') {
+    if (
+      tool.name !== 'calculatePrintQuote' &&
+      tool.name !== 'customer_lookup' &&
+      tool.name !== 'quotation'
+    ) {
       for (const p of tool.parameters) {
         if (!p.name) continue;
         if (p.type === 'NUMBER') sampleArgs[p.name] = 1000;
@@ -1070,11 +1087,27 @@ export function AgentBuilderPanel({
                                 }
                                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
                               >
-                                <option value="POST">POST (JSON body)</option>
-                                <option value="GET">GET (Query params)</option>
+                                <option value="POST">POST</option>
+                                <option value="GET">GET</option>
                               </select>
                             </div>
-                            <div className="sm:col-span-9 space-y-1">
+                            <div className="sm:col-span-3 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Body Format
+                              </label>
+                              <select
+                                value={newToolBodyFormat}
+                                disabled={newToolWebhookMethod === 'GET'}
+                                onChange={(e) =>
+                                  setNewToolBodyFormat(e.target.value as ToolWebhookBodyFormat)
+                                }
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md disabled:opacity-50"
+                              >
+                                <option value="json">JSON</option>
+                                <option value="form">Form URL-Encoded</option>
+                              </select>
+                            </div>
+                            <div className="sm:col-span-6 space-y-1">
                               <label className="block text-[11px] font-medium text-slate-600">
                                 HTTPS Endpoint URL
                               </label>
@@ -1083,14 +1116,14 @@ export function AgentBuilderPanel({
                                 required={newToolWebhookEnabled}
                                 value={newToolWebhookUrl}
                                 onChange={(e) => setNewToolWebhookUrl(e.target.value)}
-                                placeholder="https://your-calculator.com/api/quote"
+                                placeholder="https://padmashree.com/api/customer_lookup/"
                                 className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB]"
                               />
                             </div>
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                            <div className="sm:col-span-4 space-y-1">
+                            <div className="sm:col-span-3 space-y-1">
                               <label className="block text-[11px] font-medium text-slate-600">
                                 Auth Header (optional)
                               </label>
@@ -1098,23 +1131,35 @@ export function AgentBuilderPanel({
                                 type="text"
                                 value={newToolAuthHeader}
                                 onChange={(e) => setNewToolAuthHeader(e.target.value)}
-                                placeholder="X-API-Key or Authorization"
+                                placeholder="X-API-Key"
                                 className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
                               />
                             </div>
-                            <div className="sm:col-span-5 space-y-1">
+                            <div className="sm:col-span-3 space-y-1">
                               <label className="block text-[11px] font-medium text-slate-600">
-                                Server .env Var Name (optional)
+                                Auth Body Field (optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={newToolAuthBodyField}
+                                onChange={(e) => setNewToolAuthBodyField(e.target.value)}
+                                placeholder="key"
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                              />
+                            </div>
+                            <div className="sm:col-span-4 space-y-1">
+                              <label className="block text-[11px] font-medium text-slate-600">
+                                Server .env Var Name
                               </label>
                               <input
                                 type="text"
                                 value={newToolAuthEnvVar}
                                 onChange={(e) => setNewToolAuthEnvVar(e.target.value)}
-                                placeholder="CALCULATOR_API_KEY"
+                                placeholder="EXT_API_PADMASHREE_CRM_KEY"
                                 className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
                               />
                             </div>
-                            <div className="sm:col-span-3 space-y-1">
+                            <div className="sm:col-span-2 space-y-1">
                               <label className="block text-[11px] font-medium text-slate-600">
                                 Timeout (ms)
                               </label>
@@ -1130,7 +1175,7 @@ export function AgentBuilderPanel({
                             </div>
                           </div>
                           <p className="text-[11px] text-slate-500">
-                            Store any secret token in your server&apos;s <span className="font-mono">.env</span> file (starting with <span className="font-mono">CALCULATOR_</span>, <span className="font-mono">TOOL_API_</span>, <span className="font-mono">ESTIMATOR_</span>, or <span className="font-mono">EXT_API_</span>) — never paste raw API keys here.
+                            Store any secret token in your server&apos;s <span className="font-mono">.env</span> file (starting with <span className="font-mono">CALCULATOR_</span>, <span className="font-mono">TOOL_API_</span>, <span className="font-mono">ESTIMATOR_</span>, or <span className="font-mono">EXT_API_</span>) — never paste raw API keys here or in the AI prompt.
                           </p>
                         </div>
                       )}
@@ -1271,18 +1316,40 @@ export function AgentBuilderPanel({
                                       handleUpdateToolWebhook(tool.id, {
                                         url: tool.webhook?.url ?? '',
                                         method: e.target.value as ToolWebhookMethod,
+                                        bodyFormat: tool.webhook?.bodyFormat,
                                         authHeaderName: tool.webhook?.authHeaderName,
+                                        authBodyField: tool.webhook?.authBodyField,
                                         authEnvVar: tool.webhook?.authEnvVar,
                                         timeoutMs: tool.webhook?.timeoutMs ?? 5000,
                                       })
                                     }
                                     className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
                                   >
-                                    <option value="POST">POST (JSON)</option>
-                                    <option value="GET">GET (Query)</option>
+                                    <option value="POST">POST</option>
+                                    <option value="GET">GET</option>
                                   </select>
                                 </div>
-                                <div className="sm:col-span-9 space-y-1">
+                                <div className="sm:col-span-3 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Body Format
+                                  </label>
+                                  <select
+                                    value={tool.webhook?.bodyFormat ?? 'json'}
+                                    disabled={(tool.webhook?.method ?? 'POST') === 'GET'}
+                                    onChange={(e) =>
+                                      tool.webhook?.url &&
+                                      handleUpdateToolWebhook(tool.id, {
+                                        ...tool.webhook,
+                                        bodyFormat: e.target.value as ToolWebhookBodyFormat,
+                                      })
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md disabled:opacity-50"
+                                  >
+                                    <option value="json">JSON</option>
+                                    <option value="form">Form URL-Encoded</option>
+                                  </select>
+                                </div>
+                                <div className="sm:col-span-6 space-y-1">
                                   <label className="block text-[11px] font-medium text-slate-600">
                                     HTTPS Endpoint URL
                                   </label>
@@ -1296,20 +1363,22 @@ export function AgentBuilderPanel({
                                           ? {
                                               url: e.target.value,
                                               method: tool.webhook?.method ?? 'POST',
+                                              bodyFormat: tool.webhook?.bodyFormat,
                                               authHeaderName: tool.webhook?.authHeaderName,
+                                              authBodyField: tool.webhook?.authBodyField,
                                               authEnvVar: tool.webhook?.authEnvVar,
                                               timeoutMs: tool.webhook?.timeoutMs ?? 5000,
                                             }
                                           : undefined
                                       )
                                     }
-                                    placeholder="https://your-calculator.com/api/quote"
+                                    placeholder="https://padmashree.com/api/customer_lookup/"
                                     className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB]"
                                   />
                                 </div>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                                <div className="sm:col-span-4 space-y-1">
+                                <div className="sm:col-span-3 space-y-1">
                                   <label className="block text-[11px] font-medium text-slate-600">
                                     Auth Header (optional)
                                   </label>
@@ -1327,7 +1396,26 @@ export function AgentBuilderPanel({
                                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
                                   />
                                 </div>
-                                <div className="sm:col-span-5 space-y-1">
+                                <div className="sm:col-span-3 space-y-1">
+                                  <label className="block text-[11px] font-medium text-slate-600">
+                                    Auth Body Field
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={tool.webhook?.authBodyField ?? ''}
+                                    onChange={(e) =>
+                                      tool.webhook?.url &&
+                                      handleUpdateToolWebhook(tool.id, {
+                                        ...tool.webhook,
+                                        authBodyField:
+                                          e.target.value.replace(/[^A-Za-z0-9_]/g, '') || undefined,
+                                      })
+                                    }
+                                    placeholder="key"
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                                  />
+                                </div>
+                                <div className="sm:col-span-4 space-y-1">
                                   <label className="block text-[11px] font-medium text-slate-600">
                                     Server .env Var Name
                                   </label>
@@ -1341,11 +1429,11 @@ export function AgentBuilderPanel({
                                         authEnvVar: e.target.value.toUpperCase() || undefined,
                                       })
                                     }
-                                    placeholder="CALCULATOR_API_KEY"
+                                    placeholder="EXT_API_PADMASHREE_CRM_KEY"
                                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
                                   />
                                 </div>
-                                <div className="sm:col-span-3 space-y-1">
+                                <div className="sm:col-span-2 space-y-1">
                                   <label className="block text-[11px] font-medium text-slate-600">
                                     Timeout (ms)
                                   </label>
@@ -1366,6 +1454,9 @@ export function AgentBuilderPanel({
                                   />
                                 </div>
                               </div>
+                              <p className="text-[11px] text-slate-500">
+                                Only enter the <span className="font-mono">.env</span> variable name here — the secret key stays on your server and is never sent to the AI prompt.
+                              </p>
                             </div>
                           )}
 

@@ -12,12 +12,17 @@ export interface ToolParameter {
 }
 
 export type ToolWebhookMethod = 'POST' | 'GET';
+export type ToolWebhookBodyFormat = 'json' | 'form';
 
 export interface AgentToolWebhookConfig {
   url: string;
   method: ToolWebhookMethod;
+  /** POST request body encoding ('json' default, or 'form' for application/x-www-form-urlencoded). */
+  bodyFormat?: ToolWebhookBodyFormat;
   /** Optional header name for API authentication (e.g. X-API-Key or Authorization). */
   authHeaderName?: string;
+  /** Optional fixed body/form/query field name for API authentication (e.g. key). */
+  authBodyField?: string;
   /** Server-side .env variable name holding the secret (must start with CALCULATOR_, TOOL_API_, ESTIMATOR_, or EXT_API_). */
   authEnvVar?: string;
   /** Timeout in milliseconds (clamped 1000-8000, default 5000). */

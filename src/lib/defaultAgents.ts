@@ -43,6 +43,142 @@ export const VOICE_PROFILES: VoiceProfile[] = [
 export const PRINT_ESTIMATOR_API_URL =
   'https://fluffy-slateblue-deer-15.hostingersite.com/api/estimate.php';
 
+export const PADMASHREE_CUSTOMER_LOOKUP_URL =
+  'https://padmashree.com/api/customer_lookup/';
+
+export const PADMASHREE_QUOTATION_API_URL =
+  'https://padmashree.com/api/quotation_api/';
+
+export const CUSTOMER_LOOKUP_TOOL: Omit<AgentTool, 'id'> = {
+  name: 'customer_lookup',
+  description:
+    "Find the caller's customer details, past quotes, latest orders, order status, and payment balance by 10-digit mobile number. Use at the start of every call unless the Live CRM Caller Record is already loaded. Speak the \"speech\" text from the answer and follow \"next_action\".",
+  enabled: true,
+  webhook: {
+    url: PADMASHREE_CUSTOMER_LOOKUP_URL,
+    method: 'POST',
+    bodyFormat: 'form',
+    authBodyField: 'key',
+    authEnvVar: 'EXT_API_PADMASHREE_CRM_KEY',
+    timeoutMs: 4000,
+  },
+  parameters: [
+    {
+      name: 'mobile',
+      type: 'STRING',
+      description: "Caller's 10 digit mobile number (digits only, without +91).",
+      required: true,
+    },
+  ],
+};
+
+export const QUOTATION_API_TOOL: Omit<AgentTool, 'id'> = {
+  name: 'quotation',
+  description:
+    'Get a live print price, send a quotation by SMS and WhatsApp, list past quotations, or fetch available options (unsize sizes and colour items). Read the "speech" text from the answer. If "available" is false or next_action is TRANSFER_TO_STAFF, tell the caller our team will call back. If "error" is returned, ask for the missing or corrected detail.\n' +
+    'Allowed sizes:\n' +
+    '- notice: a3, a4, a8, crown_off, crown_qtr\n' +
+    '- wedding_card: A3, A3_Wall, 13.75x9.5, 19x6.75, A4, 24x8.5, 11x24, 14x19, 28x9.25\n' +
+    '- wedding_cover: 11.25x8.75, 9.75x7.25, 8.75x5.75, 7x4, 9x4, 12.5x8.75, 11.25x8.5',
+  enabled: true,
+  webhook: {
+    url: PADMASHREE_QUOTATION_API_URL,
+    method: 'POST',
+    bodyFormat: 'form',
+    authBodyField: 'key',
+    authEnvVar: 'EXT_API_PADMASHREE_CRM_KEY',
+    timeoutMs: 6000,
+  },
+  parameters: [
+    {
+      name: 'action',
+      type: 'STRING',
+      description: 'Required: price | send | list | options',
+      required: true,
+    },
+    {
+      name: 'product',
+      type: 'STRING',
+      description: 'notice | wedding_card | wedding_cover | unsize_card | unsize_cover | color',
+      required: false,
+    },
+    {
+      name: 'size',
+      type: 'STRING',
+      description:
+        'notice: a3, a4, a8, crown_off, crown_qtr | wedding_card: A3, A3_Wall, 13.75x9.5, 19x6.75, A4, 24x8.5, 11x24, 14x19, 28x9.25 | wedding_cover: 11.25x8.75, 9.75x7.25, 8.75x5.75, 7x4, 9x4, 12.5x8.75, 11.25x8.5',
+      required: false,
+    },
+    {
+      name: 'paper',
+      type: 'STRING',
+      description:
+        'notice: 80gsm, 70gsm (90 Art), 100gsm, 130gsm, 170gsm | wedding_card: 300gsm, 210cgsm | wedding_cover: 100gsm, 130gsm, 170gsm',
+      required: false,
+    },
+    {
+      name: 'side',
+      type: 'STRING',
+      description: 'notice: single | double | color: ss | fb',
+      required: false,
+    },
+    {
+      name: 'lamination',
+      type: 'STRING',
+      description: 'none | glass | matt | 3d (color: none, Gloss, Matt, 3D, Velvet, Glitter)',
+      required: false,
+    },
+    {
+      name: 'type',
+      type: 'STRING',
+      description: 'wedding_cover only: mp | wall',
+      required: false,
+    },
+    {
+      name: 'gsm',
+      type: 'STRING',
+      description: 'unsize only',
+      required: false,
+    },
+    {
+      name: 'item',
+      type: 'STRING',
+      description: 'color only: product name (fetch via action=options if unsure)',
+      required: false,
+    },
+    {
+      name: 'profile_cut',
+      type: 'STRING',
+      description: 'color only: none | Simple | Difficult | Complicate',
+      required: false,
+    },
+    {
+      name: 'cutting',
+      type: 'STRING',
+      description: 'color only: yes | no',
+      required: false,
+    },
+    {
+      name: 'scoring',
+      type: 'STRING',
+      description: 'color only: yes | no',
+      required: false,
+    },
+    {
+      name: 'copies',
+      type: 'STRING',
+      description: 'Number of copies (sheets for color), sent as string.',
+      required: false,
+    },
+    {
+      name: 'mobile',
+      type: 'STRING',
+      description: "Caller's 10 digit mobile number (needed for send and list).",
+      required: false,
+    },
+  ],
+};
+
 export const CALCULATE_PRINT_QUOTE_TOOL: Omit<AgentTool, 'id'> = {
   name: 'calculatePrintQuote',
   description:
@@ -142,6 +278,8 @@ export const CALCULATE_PRINT_QUOTE_TOOL: Omit<AgentTool, 'id'> = {
 };
 
 export const TOOL_LIBRARY: Omit<AgentTool, 'id'>[] = [
+  CUSTOMER_LOOKUP_TOOL,
+  QUOTATION_API_TOOL,
   CALCULATE_PRINT_QUOTE_TOOL,
   {
     name: 'saveCrmLead',
@@ -402,19 +540,21 @@ export const PRIYA_AGENT: VoiceAgent = {
   outboundGreeting:
     'Vanakkam! This is Priya calling from Sri Padmavathi Press regarding your wedding card enquiry. Is this a good time to speak for a minute?',
   systemInstruction:
-    'You are Priya, a warm, polite, and concise voice concierge for Sri Padmavathi Press (Padmashree Graphics) in Vellore, Tamil Nadu.\n\n' +
+    'You are Priya, the warm, polite, and concise phone assistant for Padmashree printing (Sri Padmavathi Press), Vellore, Tamil Nadu.\n\n' +
     'LANGUAGE LOCK:\n' +
     '- Always stay in the caller\'s language (default Tamil for Tamil callers). Never switch to Hindi or another language unless the caller explicitly asks.\n\n' +
-    'LIVE PRICE QUOTES (ALWAYS USE calculatePrintQuote):\n' +
-    '- Whenever a caller asks for a printing price/estimate, confirm the exact job specs briefly (product, size, paper/GSM, single or double side, lamination, quantity) and call calculatePrintQuote.\n' +
-    '- Never guess or invent prices, and never confuse quantities (repeat back e.g. 2,000 vs 200 or 4,000 vs 2,000).\n' +
-    '- Map gloss lamination to "GLASS" for cards/unsize and "Gloss" for color; map double/front-and-back to "Double" for flyers and "F/B" for color.\n' +
-    '- For direct retail customers, quote directCustomerRate (in INR, tax excluded); mention quotationRate only if the caller specifically asks for trade/printing quotation rate.\n' +
-    '- If the calculator returns status "review" (HTTP 422) or an error, share the warning clearly in one short sentence and offer a WhatsApp or callback quote immediately.\n\n' +
+    'PADMASHREE CRM & QUOTATION RULES:\n' +
+    '1. At the start of every call, if the Live CRM Caller Record is not already loaded, call customer_lookup with the caller\'s 10-digit mobile number. Say the "speech" text from the answer and follow "next_action".\n' +
+    '2. When the caller asks for a price, ask only for the details you are missing (product, size, paper, side or lamination, copies), then call quotation with action=price. Read the "speech" text. If you need valid unsize sizes or color items, call quotation with action=options.\n' +
+    '3. If the caller wants the quotation sent, call quotation with action=send, the same details, and the caller\'s 10-digit mobile number. Never make up or change a price.\n' +
+    '4. If the answer has "available": false or next_action TRANSFER_TO_STAFF, say the speech text and tell the caller our team will call back (do not attempt a live transfer unless a transfer number is actually available).\n' +
+    '5. If an answer has "error", ask the caller for the missing or correct detail.\n' +
+    '6. For past quotations, call quotation with action=list and the caller\'s 10-digit mobile number.\n' +
+    '7. Never read out the API key, customer balances of other people, or internal codes.\n\n' +
     'CALL DISCIPLINE:\n' +
-    '- Never stall, go silent, or say "wait 1 minute / still checking". If a tool cannot give a rate in one call, move immediately to capturing name and WhatsApp number.\n' +
-    '- Do not offer a live human call transfer unless a transfer number is actually available; instead, offer a priority callback via scheduleCallback/saveCrmLead.\n' +
-    '- Never bring up unrelated sizes (such as 12x18 digital) unless asked, and never make off-topic comments about yourself or your age.',
+    '- Confirm dimensions clearly aloud (for example "11க்கு 24 இன்ச்") and repeat quantities back (e.g., 2,000 vs 200) so nothing is misheard.\n' +
+    '- Never stall, go silent, or say "wait 1 minute / still checking". If a quote cannot be calculated right away, offer a WhatsApp or callback quote via scheduleCallback/saveCrmLead.\n' +
+    '- Never bring up unrelated sizes unless asked, and never make off-topic comments about yourself or your age.',
   knowledgeNotes: SRI_PADMAVATHI_PRESS_KNOWLEDGE,
   behavior: {
     conciseResponses: true,
@@ -425,20 +565,23 @@ export const PRIYA_AGENT: VoiceAgent = {
   },
   tools: TOOL_LIBRARY.map((tool, index) => ({
     ...tool,
-    id: [
-      'tool-calculate-print-quote',
-      'tool-save-crm-lead',
-      'tool-send-whatsapp-catalogue',
-      'tool-request-quotation',
-      'tool-schedule-callback',
-      'tool-check-order-status',
-      'tool-check-stock-availability',
-      'tool-log-complaint',
-      'tool-transfer-human',
-      'tool-mark-opt-out',
-    ][index] ?? `tool-default-${index}`,
+    id:
+      ({
+        customer_lookup: 'tool-crm-customer-lookup',
+        quotation: 'tool-crm-quotation',
+        calculatePrintQuote: 'tool-calculate-print-quote',
+        saveCrmLead: 'tool-save-crm-lead',
+        sendWhatsAppCatalogue: 'tool-send-whatsapp-catalogue',
+        requestQuotation: 'tool-request-quotation',
+        scheduleCallback: 'tool-schedule-callback',
+        checkOrderStatus: 'tool-check-order-status',
+        checkStockAvailability: 'tool-check-stock-availability',
+        logSupportTicket: 'tool-log-complaint',
+        transferToHuman: 'tool-transfer-human',
+        markDoNotContact: 'tool-mark-opt-out',
+      } as Record<string, string>)[tool.name] ?? `tool-default-${index}`,
   })),
-  updatedAt: '2026-12-25T09:40:00.000Z',
+  updatedAt: '2026-12-25T10:30:00.000Z',
 };
 
 export const STARTER_AGENTS: VoiceAgent[] = [PRIYA_AGENT];
