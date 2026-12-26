@@ -139,6 +139,22 @@ import {
   sipFrameToPcm16k,
 } from './server/sipCodec';
 import { LiveTakeoverRegistry } from './server/liveTakeover';
+import {
+  authenticateOperator,
+  claimInitialAdminAccount,
+  createStaffAccount,
+  deleteStaffAccount,
+  extractBearerToken as extractOperatorBearerToken,
+  getOperatorAuthStatus,
+  isOperatorAuthRequired,
+  listStaffAccounts,
+  verifyOperatorToken,
+} from './server/operatorAuth';
+import {
+  getMobileFallbackSettings,
+  getRecentFallbackEvents,
+  saveMobileFallbackSettings,
+} from './server/mobileFallback';
 import type {
   DatabaseEngineType,
   SipAudioCodec,
@@ -1491,7 +1507,10 @@ const TELECMI_OUTBOUND_URLS: Record<TelecmiRegion, string> = {
 };
 
 let boundTelecmiAgent: VoiceAgent = PRIYA_AGENT;
-const pendingOutboundAgents = new Map<string, { agent: VoiceAgent; createdAt: number }>();
+const pendingOutboundAgents = new Map<
+  string,
+  { agent: VoiceAgent; createdAt: number; connectMode?: 'ai' | 'human' }
+>();
 const telecmiCallLogs: TelecmiCallLog[] = [];
 const MAX_TELECMI_CALL_LOGS = 50;
 
@@ -1888,6 +1907,14 @@ async function startServer() {
 
   // 1f. Place Outbound Phone Call via TeleCMI PIOPIY PCMO REST API
   app.post('/api/telecmi/outbound', async (req, res) => {
+    if (isOperatorAuthRequired()) {
+      const token = extractOperatorBearerToken(req.headers.authorization);
+      if (!verifyOperatorToken(token)) {
+        return res.status(401).json({
+          error: 'Please sign in with your staff account before placing outbound calls.',
+        });
+      }
+    }
     try {
       const appIdRaw = process.env.TELECMI_APP_ID?.trim() || '';
       const appSecret = process.env.TELECMI_APP_SECRET?.trim() || '';
@@ -1918,6 +1945,8 @@ async function startServer() {
       const region: TelecmiRegion =
         req.body?.region === 'global' ? 'global' : 'ind';
       const voiceQuality = req.body?.voiceQuality === '8000' ? '8000' : '16000';
+      const connectMode: 'ai' | 'human' =
+        req.body?.connectMode === 'human' ? 'human' : 'ai';
 
       const requestedAgent = sanitizeIncomingAgent(req.body?.agent) ?? boundTelecmiAgent;
       cleanupExpiredOutboundAgents();
@@ -1925,6 +1954,7 @@ async function startServer() {
       pendingOutboundAgents.set(sessionId, {
         agent: requestedAgent,
         createdAt: Date.now(),
+        connectMode,
       });
 
       const publicBaseUrl = resolvePublicBaseUrl(req);
@@ -2546,12 +2576,149 @@ async function startServer() {
     }),
   });
 
-  const liveTakeover = new LiveTakeoverRegistry((callId, patch) => {
-    liveOps.updateCall(callId, patch);
-  });
+  const liveTakeover = new LiveTakeoverRegistry(
+    (callId, patch) => {
+      liveOps.updateCall(callId, patch);
+    },
+    () => liveOps.getSubscriberCount()
+  );
 
   app.get('/api/operations/live', (_req, res) => {
     return res.json(liveOps.getSnapshot());
+  });
+
+  // 3c-ii. Operator Staff Login, Role Management & Mobile Fallback Routes
+  const requireOperatorSession = (
+    req: express.Request,
+    res: express.Response,
+    opts?: { adminOnly?: boolean }
+  ) => {
+    if (!isOperatorAuthRequired()) {
+      return { bypassed: true as const, session: null };
+    }
+    const token = extractOperatorBearerToken(req.headers.authorization);
+    const session = verifyOperatorToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in with your staff account.' });
+      return null;
+    }
+    if (opts?.adminOnly && session.role !== 'admin') {
+      res.status(403).json({ error: 'Admin role is required for this action.' });
+      return null;
+    }
+    return { bypassed: false as const, session };
+  };
+
+  app.get('/api/operator/auth/status', (_req, res) => {
+    return res.json(getOperatorAuthStatus());
+  });
+
+  app.post('/api/operator/auth/claim', (req, res) => {
+    const body = (req.body ?? {}) as {
+      username?: unknown;
+      displayName?: unknown;
+      password?: unknown;
+    };
+    const result = claimInitialAdminAccount(body);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.status(201).json({
+      token: result.token,
+      session: result.session,
+      status: getOperatorAuthStatus(),
+    });
+  });
+
+  app.post('/api/operator/auth/login', (req, res) => {
+    const body = (req.body ?? {}) as {
+      username?: unknown;
+      displayName?: unknown;
+      password?: unknown;
+    };
+    const result = authenticateOperator(body);
+    if (!result.ok) {
+      return res.status(401).json({ error: result.error });
+    }
+    return res.json({
+      token: result.token,
+      session: result.session,
+    });
+  });
+
+  app.get('/api/operator/auth/me', (req, res) => {
+    const token = extractOperatorBearerToken(req.headers.authorization);
+    const session = verifyOperatorToken(token);
+    if (!session) {
+      return res.status(401).json({ error: 'Not signed in.' });
+    }
+    return res.json({ session });
+  });
+
+  app.get('/api/operator/auth/staff', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    return res.json({ accounts: listStaffAccounts() });
+  });
+
+  app.post('/api/operator/auth/staff', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    const body = (req.body ?? {}) as {
+      username?: unknown;
+      displayName?: unknown;
+      password?: unknown;
+      role?: unknown;
+    };
+    const result = createStaffAccount(body);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.status(201).json({ account: result.account });
+  });
+
+  app.delete('/api/operator/auth/staff/:id', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    const requesterId = check.session?.userId || '';
+    const result = deleteStaffAccount(String(req.params.id || ''), requesterId);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json({ deleted: true });
+  });
+
+  app.get('/api/operator/fallback', (req, res) => {
+    const check = requireOperatorSession(req, res);
+    if (!check) return;
+    return res.json({
+      settings: getMobileFallbackSettings(),
+      events: getRecentFallbackEvents(),
+    });
+  });
+
+  app.put('/api/operator/fallback', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = saveMobileFallbackSettings({
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      fallbackPhone: typeof body.fallbackPhone === 'string' ? body.fallbackPhone : undefined,
+      timeoutSeconds: typeof body.timeoutSeconds === 'number' ? body.timeoutSeconds : undefined,
+      ringDashboardFirst:
+        typeof body.ringDashboardFirst === 'boolean' ? body.ringDashboardFirst : undefined,
+      afterHoursMessage:
+        typeof body.afterHoursMessage === 'string' ? body.afterHoursMessage : undefined,
+      autoCallbackNote:
+        typeof body.autoCallbackNote === 'boolean' ? body.autoCallbackNote : undefined,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error });
+    }
+    return res.json({
+      settings: result.settings,
+      events: getRecentFallbackEvents(),
+    });
   });
 
   // 3d. Built-In Leads & Enquiries Storage + External Webhook Sync Routes
@@ -4133,11 +4300,20 @@ async function startServer() {
   });
 
   app.post('/api/sip/outbound', async (req, res) => {
+    if (isOperatorAuthRequired()) {
+      const token = extractOperatorBearerToken(req.headers.authorization);
+      if (!verifyOperatorToken(token)) {
+        return res.status(401).json({
+          error: 'Please sign in with your staff account before placing outbound calls.',
+        });
+      }
+    }
     const gatewayWebhookUrl = process.env.SIP_GATEWAY_WEBHOOK_URL?.trim();
     const body = (req.body ?? {}) as {
       to?: unknown;
       fromDid?: unknown;
       agent?: unknown;
+      connectMode?: unknown;
     };
     const destDigits = sanitizePhoneDigits(body.to);
     if (destDigits.length < 7 || destDigits.length > 15) {
@@ -4161,11 +4337,13 @@ async function startServer() {
     }
 
     const sanitizedAgent = sanitizeIncomingAgent(body.agent);
+    const connectMode: 'ai' | 'human' = body.connectMode === 'human' ? 'human' : 'ai';
     const callToken = `sip_out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    if (sanitizedAgent) {
+    if (sanitizedAgent || connectMode === 'human') {
       pendingOutboundAgents.set(callToken, {
-        agent: sanitizedAgent,
+        agent: sanitizedAgent ?? resolveAgentForSipDid(fromDid).agent,
         createdAt: Date.now(),
+        connectMode,
       });
     }
 
@@ -5163,6 +5341,12 @@ async function startServer() {
         },
         hangUp: () => cleanupTelecmiBridge('completed'),
       });
+      if (outboundEntry?.connectMode === 'human') {
+        liveTakeover.requestTransfer(callLog.id, {
+          department: 'Outbound Dialpad',
+          reason: 'Outbound call placed in Human Connect mode — ready to take over',
+        });
+      }
       if (direction === 'inbound') {
         console.log(
           `[Inbound Caller] channel=telecmi from=${fromNumber.length >= 7 ? `***${fromNumber.slice(-4)}` : fromNumber} crm=${telecmiCallerCtx.crmStatus} matched=${telecmiCallerCtx.matchedName ? 'yes' : 'no'} greetByName=${agent.behavior?.greetCallerByName !== false}`
@@ -5238,6 +5422,7 @@ async function startServer() {
                 const pcm24k = Buffer.from(part.inlineData.data, 'base64');
                 const pcm16k = resamplePcm16(pcm24k, 24000, 16000);
                 telecmiRecorder.appendAgentPcm16k(pcm16k);
+                liveTakeover.forwardAgentAudio(callLog.id, pcm16k);
                 const resampled =
                   telecmiSampleRate === 16000
                     ? pcm16k
@@ -5348,8 +5533,8 @@ async function startServer() {
             : Buffer.from(data as ArrayBuffer);
           const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
           telecmiRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
-            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
             return;
           }
           if (!liveSession) return;
@@ -5368,8 +5553,8 @@ async function startServer() {
           const rawBuf = Buffer.from(parsed.audioContent, 'base64');
           const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
           telecmiRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
-            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
             return;
           }
           if (!liveSession) return;
@@ -5769,6 +5954,12 @@ async function startServer() {
         },
         hangUp: () => cleanupSipBridge('completed'),
       });
+      if (pendingOutbound?.connectMode === 'human') {
+        liveTakeover.requestTransfer(callLog.id, {
+          department: 'Outbound Dialpad',
+          reason: 'Outbound call placed in Human Connect mode — ready to take over',
+        });
+      }
       if (direction === 'inbound') {
         const cleanSipDigits = sanitizePhoneDigits(fromParam);
         console.log(
@@ -5843,6 +6034,7 @@ async function startServer() {
                 const pcm24k = Buffer.from(part.inlineData.data, 'base64');
                 const pcm16k = resamplePcm16(pcm24k, 24000, 16000);
                 sipRecorder.appendAgentPcm16k(pcm16k);
+                liveTakeover.forwardAgentAudio(callLog.id, pcm16k);
                 const wireAudio = pcm24kToSipFrame(pcm24k, codec);
                 outboundQueue = Buffer.concat([outboundQueue, wireAudio]);
               }
@@ -5959,8 +6151,8 @@ async function startServer() {
           noteInboundAudioPacket();
           const pcm16k = sipFrameToPcm16k(rawBuf, codec);
           sipRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
-            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
             return;
           }
           if (!liveSession) return;
@@ -6004,8 +6196,8 @@ async function startServer() {
           noteInboundAudioPacket();
           const pcm16k = sipFrameToPcm16k(rawBuf, codec);
           sipRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
-            liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
             return;
           }
           if (!liveSession) return;

@@ -213,6 +213,59 @@ export interface ActiveCallSnapshot {
   transferRequestedAt?: string | null;
   callerName?: string | null;
   canTakeOver?: boolean;
+  monitorCount?: number;
+  fallbackStatus?: 'idle' | 'scheduled' | 'triggered';
+  fallbackTargetPhone?: string | null;
+}
+
+export type OperatorRole = 'admin' | 'operator';
+
+export interface OperatorAuthStatus {
+  authRequired: boolean;
+  envAdminConfigured: boolean;
+  accountCount: number;
+  canClaimAdmin: boolean;
+}
+
+export interface OperatorSessionInfo {
+  userId: string;
+  username: string;
+  displayName: string;
+  role: OperatorRole;
+  source: 'env_admin' | 'account';
+  exp: number;
+}
+
+export interface StaffAccountPublic {
+  id: string;
+  username: string;
+  displayName: string;
+  role: OperatorRole;
+  createdAt: string;
+}
+
+export interface MobileFallbackSettings {
+  enabled: boolean;
+  fallbackPhone: string;
+  timeoutSeconds: number;
+  ringDashboardFirst: boolean;
+  afterHoursMessage: string;
+  autoCallbackNote: boolean;
+  updatedAt: string;
+}
+
+export interface MobileFallbackEvent {
+  id: string;
+  callId: string;
+  callerPhone: string;
+  callerName: string | null;
+  department: string;
+  reason: string;
+  targetPhone: string;
+  trigger: 'no_operator_online' | 'timeout' | 'manual';
+  status: 'queued_callback' | 'notified_webhook' | 'failed';
+  detail: string;
+  createdAt: string;
 }
 
 export interface TrafficPoint {

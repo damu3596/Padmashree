@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
+  Ear,
   Headphones,
   Mic,
   MicOff,
@@ -9,20 +10,28 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { TranscriptEntry } from '../types/agent';
+import type { CallControlMode, TranscriptEntry } from '../types/agent';
+
+export type SoftphoneSessionMode = 'monitor' | 'takeover';
 
 interface OperatorSoftphoneDockProps {
   callId: string;
+  initialMode: SoftphoneSessionMode;
   operatorName: string;
+  authToken?: string | null;
   initialCallerPhone: string;
   initialCallerName?: string | null;
   initialAgentName: string;
   initialReason?: string | null;
   initialDepartment?: string | null;
+  onRequireAuth?: () => void;
   onClose: () => void;
 }
 
-type DockState = 'connecting' | 'live' | 'returned' | 'ended' | 'error';
+type DockState = 'connecting' | 'monitoring' | 'live' | 'returned' | 'ended' | 'error';
+
+const MONITOR_TAG_CALLER = 0x01;
+const MONITOR_TAG_AGENT = 0x02;
 
 function downsampleFloatToInt16(
   floatSamples: Float32Array,
@@ -72,24 +81,37 @@ function formatTimer(seconds: number): string {
 
 export function OperatorSoftphoneDock({
   callId,
+  initialMode,
   operatorName,
+  authToken,
   initialCallerPhone,
   initialCallerName,
   initialAgentName,
   initialReason,
   initialDepartment,
+  onRequireAuth,
   onClose,
 }: OperatorSoftphoneDockProps) {
   const [dockState, setDockState] = useState<DockState>('connecting');
-  const [statusMessage, setStatusMessage] = useState<string>('Connecting to live call...');
+  const [statusMessage, setStatusMessage] = useState<string>(
+    initialMode === 'monitor'
+      ? 'Joining call in silent listen-in mode...'
+      : 'Connecting to live call...'
+  );
   const [micError, setMicError] = useState<string | null>(null);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [hearCaller, setHearCaller] = useState(true);
+  const [hearAgent, setHearAgent] = useState(true);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [micLevel, setMicLevel] = useState(0);
   const [callerLevel, setCallerLevel] = useState(0);
+  const [agentLevel, setAgentLevel] = useState(0);
   const [callerPhone, setCallerPhone] = useState(initialCallerPhone);
   const [callerName, setCallerName] = useState<string | null>(initialCallerName ?? null);
   const [agentName, setAgentName] = useState(initialAgentName);
+  const [remoteOperatorName, setRemoteOperatorName] = useState<string | null>(null);
+  const [remoteControlMode, setRemoteControlMode] = useState<CallControlMode>('ai');
   const [reason, setReason] = useState<string | null>(initialReason ?? null);
   const [department, setDepartment] = useState<string | null>(initialDepartment ?? null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
@@ -100,14 +122,21 @@ export function OperatorSoftphoneDock({
   const micStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const playbackCursorRef = useRef(0);
+  const callerCursorRef = useRef(0);
+  const agentCursorRef = useRef(0);
   const mutedRef = useRef(false);
+  const hearCallerRef = useRef(true);
+  const hearAgentRef = useRef(true);
+  const dockStateRef = useRef<DockState>('connecting');
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const levelDecayRef = useRef<number | null>(null);
 
   mutedRef.current = muted;
+  hearCallerRef.current = hearCaller;
+  hearAgentRef.current = hearAgent;
+  dockStateRef.current = dockState;
 
-  const stopMedia = useCallback(() => {
+  const stopMicCapture = useCallback(() => {
     try {
       processorRef.current?.disconnect();
     } catch {
@@ -126,23 +155,51 @@ export function OperatorSoftphoneDock({
       }
       micStreamRef.current = null;
     }
+    setMicLevel(0);
+  }, []);
+
+  const stopMedia = useCallback(() => {
+    stopMicCapture();
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
-    playbackCursorRef.current = 0;
-    setMicLevel(0);
+    callerCursorRef.current = 0;
+    agentCursorRef.current = 0;
     setCallerLevel(0);
+    setAgentLevel(0);
+  }, [stopMicCapture]);
+
+  const ensureAudioContext = useCallback(async () => {
+    if (!audioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      await audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
   }, []);
 
-  const playCallerPcm16k = useCallback((buffer: ArrayBuffer) => {
+  const playPcm16kTrack = useCallback((buffer: ArrayBuffer, track: 'caller' | 'agent') => {
     const ctx = audioCtxRef.current;
     if (!ctx || buffer.byteLength < 2) return;
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
-    const int16 = new Int16Array(buffer);
-    setCallerLevel(calcRmsLevel(int16));
+    const evenBytes = buffer.byteLength - (buffer.byteLength % 2);
+    if (evenBytes < 2) return;
+    const int16 = new Int16Array(buffer, 0, evenBytes / 2);
+    const level = calcRmsLevel(int16);
+    if (track === 'caller') {
+      setCallerLevel(level);
+      if (!hearCallerRef.current && dockStateRef.current === 'monitoring') return;
+    } else {
+      setAgentLevel(level);
+      if (!hearAgentRef.current && dockStateRef.current === 'monitoring') return;
+    }
 
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
@@ -156,71 +213,70 @@ export function OperatorSoftphoneDock({
     node.buffer = audioBuffer;
     node.connect(ctx.destination);
 
+    const cursorRef = track === 'caller' ? callerCursorRef : agentCursorRef;
     const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.015, playbackCursorRef.current);
-    // Prevent runaway latency if audio fell behind
-    const cappedStart = startAt > now + 0.4 ? now + 0.02 : startAt;
+    const startAt = Math.max(now + 0.015, cursorRef.current);
+    const cappedStart = startAt > now + 0.45 ? now + 0.02 : startAt;
     node.start(cappedStart);
-    playbackCursorRef.current = cappedStart + audioBuffer.duration;
+    cursorRef.current = cappedStart + audioBuffer.duration;
   }, []);
 
-  const startBrowserAudio = useCallback(async (ws: WebSocket) => {
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
-      if (ctx.state === 'suspended') {
-        await ctx.resume();
-      }
-
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setMicError(
-          'Microphone requires HTTPS (or localhost). You can still read the transcript and hear audio — enable HTTPS on your VPS domain to speak.'
-        );
-        return;
-      }
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      micStreamRef.current = stream;
-
-      const source = ctx.createMediaStreamSource(stream);
-      sourceNodeRef.current = source;
-
-      const processor = ctx.createScriptProcessor(2048, 1, 1);
-      processorRef.current = processor;
-
-      processor.onaudioprocess = (event) => {
-        if (ws.readyState !== WebSocket.OPEN) return;
-        const input = event.inputBuffer.getChannelData(0);
-        const pcm16 = downsampleFloatToInt16(input, ctx.sampleRate, 16000);
-        if (mutedRef.current) {
-          setMicLevel(0);
+  const startMicCapture = useCallback(
+    async (ws: WebSocket) => {
+      try {
+        const ctx = await ensureAudioContext();
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setMicError(
+            'Microphone requires HTTPS (or localhost). You can still hear audio and read the live transcript — enable HTTPS on your VPS domain to speak.'
+          );
           return;
         }
-        setMicLevel(calcRmsLevel(pcm16));
-        ws.send(pcm16.buffer);
-      };
+        if (micStreamRef.current) return;
 
-      const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
-      source.connect(processor);
-      processor.connect(silentGain);
-      silentGain.connect(ctx.destination);
-      setMicError(null);
-    } catch (err) {
-      setMicError(
-        err instanceof Error
-          ? `Mic unavailable: ${err.message}. Check browser mic permission (HTTPS required on VPS).`
-          : 'Unable to access microphone. Check browser permissions.'
-      );
-    }
-  }, []);
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        micStreamRef.current = stream;
+
+        const source = ctx.createMediaStreamSource(stream);
+        sourceNodeRef.current = source;
+
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
+        processorRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (dockStateRef.current !== 'live') return;
+          const input = event.inputBuffer.getChannelData(0);
+          const pcm16 = downsampleFloatToInt16(input, ctx.sampleRate, 16000);
+          if (mutedRef.current) {
+            setMicLevel(0);
+            return;
+          }
+          setMicLevel(calcRmsLevel(pcm16));
+          ws.send(pcm16.buffer);
+        };
+
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        setMicError(null);
+      } catch (err) {
+        setMicError(
+          err instanceof Error
+            ? `Mic unavailable: ${err.message}. Check browser mic permission (HTTPS required on VPS).`
+            : 'Unable to access microphone. Check browser permissions.'
+        );
+      }
+    },
+    [ensureAudioContext]
+  );
 
   useEffect(() => {
     let active = true;
@@ -233,9 +289,10 @@ export function OperatorSoftphoneDock({
       if (!active) return;
       ws.send(
         JSON.stringify({
-          action: 'takeover',
+          action: initialMode === 'monitor' ? 'monitor' : 'takeover',
           callId,
           operatorName: operatorName.trim() || 'Staff Operator',
+          token: authToken || undefined,
         })
       );
     };
@@ -243,16 +300,32 @@ export function OperatorSoftphoneDock({
     ws.onmessage = (event) => {
       if (!active) return;
       if (event.data instanceof ArrayBuffer) {
-        playCallerPcm16k(event.data);
+        if (dockStateRef.current === 'monitoring') {
+          if (event.data.byteLength <= 1) return;
+          const bytes = new Uint8Array(event.data);
+          const tag = bytes[0];
+          const pcmSlice = event.data.slice(1);
+          if (tag === MONITOR_TAG_CALLER) {
+            playPcm16kTrack(pcmSlice, 'caller');
+          } else if (tag === MONITOR_TAG_AGENT) {
+            playPcm16kTrack(pcmSlice, 'agent');
+          }
+        } else {
+          playPcm16kTrack(event.data, 'caller');
+        }
         return;
       }
+
       try {
         const msg = JSON.parse(String(event.data)) as {
           type?: string;
+          code?: string;
           message?: string;
           callerPhone?: string;
           callerName?: string | null;
           agentName?: string;
+          operatorName?: string | null;
+          controlMode?: CallControlMode;
           transferDepartment?: string | null;
           transferReason?: string | null;
           transcript?: TranscriptEntry[];
@@ -260,8 +333,24 @@ export function OperatorSoftphoneDock({
           muted?: boolean;
         };
 
-        if (msg.type === 'takeover_confirmed') {
+        if (msg.type === 'monitor_confirmed') {
+          setDockState('monitoring');
+          setInlineNotice(null);
+          setStatusMessage('Listening silently — neither caller nor AI can hear you.');
+          if (msg.callerPhone) setCallerPhone(msg.callerPhone);
+          if (msg.callerName !== undefined) setCallerName(msg.callerName);
+          if (msg.agentName) setAgentName(msg.agentName);
+          if (msg.operatorName !== undefined) setRemoteOperatorName(msg.operatorName);
+          if (msg.controlMode) setRemoteControlMode(msg.controlMode);
+          if (msg.transferDepartment !== undefined) setDepartment(msg.transferDepartment);
+          if (msg.transferReason !== undefined) setReason(msg.transferReason);
+          if (Array.isArray(msg.transcript)) setTranscript(msg.transcript);
+          void ensureAudioContext();
+        } else if (msg.type === 'takeover_confirmed') {
           setDockState('live');
+          setInlineNotice(null);
+          setRemoteControlMode('human');
+          setRemoteOperatorName(msg.operatorName ?? operatorName);
           setStatusMessage('You are live with the caller — AI is paused.');
           if (msg.callerPhone) setCallerPhone(msg.callerPhone);
           if (msg.callerName !== undefined) setCallerName(msg.callerName);
@@ -269,7 +358,10 @@ export function OperatorSoftphoneDock({
           if (msg.transferDepartment !== undefined) setDepartment(msg.transferDepartment);
           if (msg.transferReason !== undefined) setReason(msg.transferReason);
           if (Array.isArray(msg.transcript)) setTranscript(msg.transcript);
-          void startBrowserAudio(ws);
+          void startMicCapture(ws);
+        } else if (msg.type === 'mode_changed') {
+          if (msg.controlMode) setRemoteControlMode(msg.controlMode);
+          if (msg.operatorName !== undefined) setRemoteOperatorName(msg.operatorName);
         } else if (msg.type === 'transcript_entry' && msg.entry) {
           const incoming = msg.entry;
           setTranscript((prev) => {
@@ -284,17 +376,27 @@ export function OperatorSoftphoneDock({
         } else if (msg.type === 'mute_updated') {
           setMuted(Boolean(msg.muted));
         } else if (msg.type === 'returned_to_ai') {
-          stopMedia();
+          stopMicCapture();
           setDockState('returned');
+          setRemoteControlMode('ai');
+          setRemoteOperatorName(null);
           setStatusMessage(`Call handed back to ${agentName}.`);
         } else if (msg.type === 'call_ended') {
           stopMedia();
           setDockState('ended');
           setStatusMessage('The call has ended and the recording is saved.');
         } else if (msg.type === 'operator_error') {
+          if (msg.code === 'AUTH_REQUIRED' || msg.code === 'AUTH_INVALID') {
+            onRequireAuth?.();
+          }
+          // If operator tried to barge in while monitoring and another operator owns the call, keep monitoring
+          if (dockStateRef.current === 'monitoring' && msg.code !== 'AUTH_REQUIRED' && msg.code !== 'AUTH_INVALID') {
+            setInlineNotice(msg.message || 'Unable to barge into this call right now.');
+            return;
+          }
           stopMedia();
           setDockState('error');
-          setStatusMessage(msg.message || 'Unable to take over this call.');
+          setStatusMessage(msg.message || 'Unable to connect to this call.');
         }
       } catch {
         // ignore malformed control message
@@ -304,7 +406,9 @@ export function OperatorSoftphoneDock({
     ws.onclose = () => {
       if (!active) return;
       stopMedia();
-      setDockState((prev) => (prev === 'live' || prev === 'connecting' ? 'ended' : prev));
+      setDockState((prev) =>
+        prev === 'live' || prev === 'monitoring' || prev === 'connecting' ? 'ended' : prev
+      );
     };
 
     ws.onerror = () => {
@@ -322,10 +426,10 @@ export function OperatorSoftphoneDock({
       wsRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [callId]);
+  }, [callId, initialMode]);
 
   useEffect(() => {
-    if (dockState !== 'live') return;
+    if (dockState !== 'live' && dockState !== 'monitoring') return;
     const t = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
     return () => window.clearInterval(t);
   }, [dockState]);
@@ -333,6 +437,7 @@ export function OperatorSoftphoneDock({
   useEffect(() => {
     levelDecayRef.current = window.setInterval(() => {
       setCallerLevel((v) => (v > 4 ? Math.max(0, v - 14) : 0));
+      setAgentLevel((v) => (v > 4 ? Math.max(0, v - 14) : 0));
     }, 120);
     return () => {
       if (levelDecayRef.current !== null) window.clearInterval(levelDecayRef.current);
@@ -351,6 +456,20 @@ export function OperatorSoftphoneDock({
     }
   };
 
+  const handleBargeIn = () => {
+    setInlineNotice(null);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          action: 'takeover',
+          callId,
+          operatorName: operatorName.trim() || 'Staff Operator',
+          token: authToken || undefined,
+        })
+      );
+    }
+  };
+
   const handleHandBack = () => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ action: 'handback', callId }));
@@ -366,33 +485,56 @@ export function OperatorSoftphoneDock({
     setConfirmHangup(false);
   };
 
+  const isMonitoring = dockState === 'monitoring';
+  const anotherHumanOwnsCall = isMonitoring && remoteControlMode === 'human';
+
   return (
     <section
       aria-label="Live operator softphone console"
-      className="bg-white border-2 border-[#2563EB] rounded-lg overflow-hidden shadow-sm"
+      className={`bg-white border-2 rounded-lg overflow-hidden shadow-sm ${
+        isMonitoring ? 'border-slate-700' : 'border-[#2563EB]'
+      }`}
     >
-      <div className="px-6 py-3.5 bg-blue-50/70 border-b border-blue-100 flex flex-wrap items-center justify-between gap-3">
+      <div
+        className={`px-6 py-3.5 border-b flex flex-wrap items-center justify-between gap-3 ${
+          isMonitoring ? 'bg-slate-50 border-slate-200' : 'bg-blue-50/70 border-blue-100'
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-full bg-[#2563EB] text-white flex items-center justify-center shrink-0">
-            <Headphones className="w-4 h-4" />
+          <div
+            className={`w-9 h-9 rounded-full text-white flex items-center justify-center shrink-0 ${
+              isMonitoring ? 'bg-slate-800' : 'bg-[#2563EB]'
+            }`}
+          >
+            {isMonitoring ? <Ear className="w-4 h-4" /> : <Headphones className="w-4 h-4" />}
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
-              <span>{callerName ? `${callerName} (${callerPhone})` : callerPhone || 'Live Caller'}</span>
+              <span>
+                {callerName ? `${callerName} (${callerPhone})` : callerPhone || 'Live Caller'}
+              </span>
               <span
                 className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full ${
                   dockState === 'live'
                     ? 'bg-emerald-100 text-emerald-800'
+                    : dockState === 'monitoring'
+                    ? 'bg-slate-200 text-slate-800'
                     : dockState === 'error'
                     ? 'bg-red-100 text-red-800'
                     : 'bg-slate-200 text-slate-700'
                 }`}
               >
-                {dockState === 'live' && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                {(dockState === 'live' || dockState === 'monitoring') && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                      dockState === 'live' ? 'bg-emerald-600' : 'bg-slate-700'
+                    }`}
+                  />
                 )}
                 {dockState === 'live'
                   ? 'Live with you'
+                  : dockState === 'monitoring'
+                  ? 'Silent Listen-In'
                   : dockState === 'connecting'
                   ? 'Joining...'
                   : dockState === 'returned'
@@ -404,7 +546,9 @@ export function OperatorSoftphoneDock({
             </div>
             <p className="text-xs text-slate-600 truncate mt-0.5">
               {department ? `${department} · ` : ''}
-              {reason || statusMessage}
+              {isMonitoring && anotherHumanOwnsCall
+                ? `Currently handled by ${remoteOperatorName || 'Staff'} · listening silently`
+                : reason || statusMessage}
             </p>
           </div>
         </div>
@@ -427,10 +571,17 @@ export function OperatorSoftphoneDock({
       <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Audio controls & level meters */}
         <div className="lg:col-span-5 space-y-4">
-          {micError && (
+          {micError && !isMonitoring && (
             <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <span>{micError}</span>
+            </div>
+          )}
+
+          {inlineNotice && (
+            <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>{inlineNotice}</span>
             </div>
           )}
 
@@ -441,40 +592,110 @@ export function OperatorSoftphoneDock({
                   <Volume2 className="w-3.5 h-3.5 text-[#16A34A]" />
                   Caller Audio
                 </span>
-                <span className="font-mono text-slate-400">{callerLevel}%</span>
+                <div className="flex items-center gap-2">
+                  {isMonitoring && (
+                    <button
+                      type="button"
+                      onClick={() => setHearCaller((v) => !v)}
+                      className="text-[10px] font-medium underline text-slate-500 hover:text-slate-900"
+                    >
+                      {hearCaller ? 'Mute' : 'Unmute'}
+                    </button>
+                  )}
+                  <span className="font-mono text-slate-400">{callerLevel}%</span>
+                </div>
               </div>
               <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-[#16A34A] transition-all duration-100"
+                  className={`h-full transition-all duration-100 ${
+                    hearCaller || !isMonitoring ? 'bg-[#16A34A]' : 'bg-slate-400'
+                  }`}
                   style={{ width: `${callerLevel}%` }}
                 />
               </div>
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
-                <span className="inline-flex items-center gap-1.5">
-                  {muted ? (
-                    <MicOff className="w-3.5 h-3.5 text-[#DC2626]" />
-                  ) : (
-                    <Mic className="w-3.5 h-3.5 text-[#2563EB]" />
-                  )}
-                  Your Mic ({muted ? 'Muted' : 'Live'})
-                </span>
-                <span className="font-mono text-slate-400">{micLevel}%</span>
+            {isMonitoring ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Bot className="w-3.5 h-3.5 text-[#2563EB]" />
+                    {remoteControlMode === 'human'
+                      ? `${remoteOperatorName || 'Operator'} Audio`
+                      : `${agentName} (AI) Audio`}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setHearAgent((v) => !v)}
+                      className="text-[10px] font-medium underline text-slate-500 hover:text-slate-900"
+                    >
+                      {hearAgent ? 'Mute' : 'Unmute'}
+                    </button>
+                    <span className="font-mono text-slate-400">{agentLevel}%</span>
+                  </div>
+                </div>
+                <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      hearAgent ? 'bg-[#2563EB]' : 'bg-slate-400'
+                    }`}
+                    style={{ width: `${agentLevel}%` }}
+                  />
+                </div>
               </div>
-              <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-100 ${
-                    muted ? 'bg-slate-400' : 'bg-[#2563EB]'
-                  }`}
-                  style={{ width: `${micLevel}%` }}
-                />
+            ) : (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                  <span className="inline-flex items-center gap-1.5">
+                    {muted ? (
+                      <MicOff className="w-3.5 h-3.5 text-[#DC2626]" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5 text-[#2563EB]" />
+                    )}
+                    Your Mic ({muted ? 'Muted' : 'Live'})
+                  </span>
+                  <span className="font-mono text-slate-400">{micLevel}%</span>
+                </div>
+                <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      muted ? 'bg-slate-400' : 'bg-[#2563EB]'
+                    }`}
+                    style={{ width: `${micLevel}%` }}
+                  />
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
-          {dockState === 'live' ? (
+          {dockState === 'monitoring' ? (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={handleBargeIn}
+                disabled={anotherHumanOwnsCall}
+                title={
+                  anotherHumanOwnsCall
+                    ? `Call is currently owned by ${remoteOperatorName || 'another operator'}`
+                    : 'Pause the AI and start speaking live with the caller'
+                }
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-[#2563EB] text-white hover:bg-[#1D4ED8] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <Headphones className="w-3.5 h-3.5" />
+                {anotherHumanOwnsCall
+                  ? `Owned by ${remoteOperatorName || 'Staff'}`
+                  : 'Barge In & Take Over'}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full px-3 py-2 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              >
+                Stop Listening
+              </button>
+            </div>
+          ) : dockState === 'live' ? (
             <div className="space-y-2">
               <div className="grid grid-cols-2 gap-2">
                 <button

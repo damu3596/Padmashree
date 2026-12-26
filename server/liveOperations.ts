@@ -152,6 +152,9 @@ export class LiveOperationsTracker {
         | 'transferRequestedAt'
         | 'callerName'
         | 'canTakeOver'
+        | 'monitorCount'
+        | 'fallbackStatus'
+        | 'fallbackTargetPhone'
       >
     >
   ): void {
@@ -186,8 +189,23 @@ export class LiveOperationsTracker {
     }
     if (patch.callerName !== undefined) existing.callerName = patch.callerName;
     if (patch.canTakeOver !== undefined) existing.canTakeOver = patch.canTakeOver;
+    if (patch.monitorCount !== undefined && patch.monitorCount !== existing.monitorCount) {
+      existing.monitorCount = patch.monitorCount;
+      immediate = true;
+    }
+    if (patch.fallbackStatus !== undefined && patch.fallbackStatus !== existing.fallbackStatus) {
+      existing.fallbackStatus = patch.fallbackStatus;
+      immediate = true;
+    }
+    if (patch.fallbackTargetPhone !== undefined) {
+      existing.fallbackTargetPhone = patch.fallbackTargetPhone;
+    }
 
     this.scheduleBroadcast(immediate);
+  }
+
+  public getSubscriberCount(): number {
+    return this.subscribers.size;
   }
 
   public unregisterCall(callId: string): void {

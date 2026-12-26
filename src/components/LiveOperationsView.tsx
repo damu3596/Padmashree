@@ -3,13 +3,18 @@ import {
   ArrowUpRight,
   Bell,
   BellOff,
+  Ear,
+  Grid3X3,
   Headphones,
+  Lock,
   Phone,
   PhoneCall,
+  PhoneForwarded,
   PhoneIncoming,
   PhoneOff,
   PhoneOutgoing,
   RefreshCw,
+  ShieldCheck,
   Volume2,
 } from 'lucide-react';
 import {
@@ -22,11 +27,18 @@ import {
   ActiveCallSnapshot,
   CallSessionRecord,
   OperationsSnapshot,
+  OperatorAuthStatus,
+  OperatorSessionInfo,
   PricingConfig,
   VoiceAgent,
 } from '../types/agent';
 import { AgentAvatar } from './AgentAvatar';
-import { OperatorSoftphoneDock } from './OperatorSoftphoneDock';
+import { OperatorSettingsModal } from './OperatorSettingsModal';
+import {
+  OperatorSoftphoneDock,
+  type SoftphoneSessionMode,
+} from './OperatorSoftphoneDock';
+import { WebDialpadModal } from './WebDialpadModal';
 
 interface LiveOperationsViewProps {
   agents: VoiceAgent[];
@@ -96,8 +108,17 @@ export function LiveOperationsView({
     }
   });
   const [soundAlerts, setSoundAlerts] = useState(true);
-  const [takeoverCall, setTakeoverCall] = useState<ActiveCallSnapshot | null>(null);
+  const [softphoneSession, setSoftphoneSession] = useState<{
+    call: ActiveCallSnapshot;
+    mode: SoftphoneSessionMode;
+  } | null>(null);
   const [confirmHangupId, setConfirmHangupId] = useState<string | null>(null);
+  const [dialpadOpen, setDialpadOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'fallback' | 'access' | null>(null);
+  const [authStatus, setAuthStatus] = useState<OperatorAuthStatus | null>(null);
+  // Kept strictly in React memory (never persisted to localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [operatorSession, setOperatorSession] = useState<OperatorSessionInfo | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -116,6 +137,31 @@ export function LiveOperationsView({
       setLoading(false);
     }
   }, []);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/operator/auth/status');
+      if (res.ok) {
+        setAuthStatus((await res.json()) as OperatorAuthStatus);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const effectiveOperatorName = operatorSession?.displayName || operatorName;
+
+  const ensureOperatorAccess = (callback: () => void) => {
+    if (authStatus?.authRequired && !authToken) {
+      setSettingsTab('access');
+      return;
+    }
+    callback();
+  };
 
   // Connect to real-time /ws/ops stream with automatic reconnect
   useEffect(() => {
@@ -226,10 +272,22 @@ export function LiveOperationsView({
   };
 
   const handleQuickHangUp = (callId: string) => {
+    if (authStatus?.authRequired && !authToken) {
+      setSettingsTab('access');
+      setConfirmHangupId(null);
+      return;
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws/operator`);
     ws.onopen = () => {
-      ws.send(JSON.stringify({ action: 'hangup', callId }));
+      ws.send(
+        JSON.stringify({
+          action: 'hangup',
+          callId,
+          operatorName: effectiveOperatorName,
+          token: authToken || undefined,
+        })
+      );
       window.setTimeout(() => ws.close(), 250);
     };
     ws.onerror = () => ws.close();
@@ -540,13 +598,45 @@ export function LiveOperationsView({
               <input
                 type="text"
                 aria-label="Operator display name"
-                value={operatorName}
+                value={effectiveOperatorName}
+                disabled={Boolean(operatorSession)}
                 onChange={(e) => handleOperatorNameChange(e.target.value)}
                 placeholder="Your name"
                 maxLength={40}
-                className="w-24 text-xs text-slate-900 font-medium focus:outline-none bg-transparent"
+                className="w-24 text-xs text-slate-900 font-medium focus:outline-none bg-transparent disabled:text-slate-700"
               />
             </label>
+            <button
+              type="button"
+              onClick={() => setDialpadOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Grid3X3 className="w-3.5 h-3.5 text-[#2563EB]" />
+              Dialpad
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setSettingsTab(authStatus?.authRequired && !operatorSession ? 'access' : 'fallback')
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                authStatus?.authRequired && !operatorSession
+                  ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {authStatus?.authRequired && !operatorSession ? (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  Staff Sign In
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  Fallback &amp; Access
+                </>
+              )}
+            </button>
             <button
               type="button"
               onClick={() => setSoundAlerts((v) => !v)}
@@ -590,19 +680,51 @@ export function LiveOperationsView({
           </div>
         </div>
 
-        {/* Active Browser Softphone Console */}
-        {takeoverCall && (
+        {/* Active Browser Softphone / Silent Listen-In Console */}
+        {softphoneSession && (
           <OperatorSoftphoneDock
-            callId={takeoverCall.id}
-            operatorName={operatorName}
+            callId={softphoneSession.call.id}
+            initialMode={softphoneSession.mode}
+            operatorName={effectiveOperatorName}
+            authToken={authToken}
             initialCallerPhone={
-              takeoverCall.direction === 'outbound' ? takeoverCall.to : takeoverCall.from
+              softphoneSession.call.direction === 'outbound'
+                ? softphoneSession.call.to
+                : softphoneSession.call.from
             }
-            initialCallerName={takeoverCall.callerName}
-            initialAgentName={takeoverCall.agentName}
-            initialReason={takeoverCall.transferReason}
-            initialDepartment={takeoverCall.transferDepartment}
-            onClose={() => setTakeoverCall(null)}
+            initialCallerName={softphoneSession.call.callerName}
+            initialAgentName={softphoneSession.call.agentName}
+            initialReason={softphoneSession.call.transferReason}
+            initialDepartment={softphoneSession.call.transferDepartment}
+            onRequireAuth={() => setSettingsTab('access')}
+            onClose={() => setSoftphoneSession(null)}
+          />
+        )}
+
+        {/* Web Dialpad Modal */}
+        {dialpadOpen && (
+          <WebDialpadModal
+            agents={agents}
+            telecmiConfigured={Boolean(snapshot?.telecmiConfigured)}
+            authToken={authToken}
+            onRequireAuth={() => setSettingsTab('access')}
+            onClose={() => setDialpadOpen(false)}
+          />
+        )}
+
+        {/* Mobile Fallback & Staff Access Settings Modal */}
+        {settingsTab && (
+          <OperatorSettingsModal
+            initialTab={settingsTab}
+            authStatus={authStatus}
+            session={operatorSession}
+            authToken={authToken}
+            onSessionChange={(token, session) => {
+              setAuthToken(token);
+              setOperatorSession(session);
+            }}
+            onAuthStatusRefresh={refreshAuthStatus}
+            onClose={() => setSettingsTab(null)}
           />
         )}
 
@@ -645,15 +767,48 @@ export function LiveOperationsView({
                       <p className="text-xs text-amber-900 mt-0.5 truncate">
                         {call.transferReason || 'Caller requested a human specialist'}
                       </p>
+                      {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
+                        <p className="text-[11px] font-medium text-amber-800 mt-1 inline-flex items-center gap-1">
+                          <PhoneForwarded className="w-3 h-3" />
+                          Mobile fallback alerted (+{call.fallbackTargetPhone})
+                        </p>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTakeoverCall(call)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Headphones className="w-3.5 h-3.5" />
-                      Accept &amp; Take Over
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {call.fallbackStatus === 'triggered' && (
+                        <a
+                          href={`tel:+${(call.direction === 'outbound' ? call.to : call.from).replace(/\D/g, '')}`}
+                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-amber-300 bg-white text-amber-950 hover:bg-amber-100 whitespace-nowrap"
+                        >
+                          <PhoneForwarded className="w-3.5 h-3.5" />
+                          Call Back
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          ensureOperatorAccess(() =>
+                            setSoftphoneSession({ call, mode: 'monitor' })
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                      >
+                        <Ear className="w-3.5 h-3.5" />
+                        Listen In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          ensureOperatorAccess(() =>
+                            setSoftphoneSession({ call, mode: 'takeover' })
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                      >
+                        <Headphones className="w-3.5 h-3.5" />
+                        Accept &amp; Take Over
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -1217,7 +1372,7 @@ export function LiveOperationsView({
 
                       {call.canTakeOver && (
                         <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-medium text-slate-500">
+                          <span className="text-[11px] font-medium text-slate-500 flex flex-wrap items-center gap-2">
                             {call.controlMode === 'human' ? (
                               <span className="text-[#2563EB]">
                                 Live with human operator: {call.operatorName || 'Staff'}
@@ -1229,9 +1384,21 @@ export function LiveOperationsView({
                             ) : (
                               <span>Handled by AI ({call.agentName})</span>
                             )}
+                            {typeof call.monitorCount === 'number' && call.monitorCount > 0 && (
+                              <span className="inline-flex items-center gap-1 text-slate-600">
+                                <Ear className="w-3 h-3" />
+                                {call.monitorCount} listening
+                              </span>
+                            )}
+                            {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
+                              <span className="inline-flex items-center gap-1 text-amber-700">
+                                <PhoneForwarded className="w-3 h-3" />
+                                Fallback alerted
+                              </span>
+                            )}
                           </span>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {confirmHangupId === call.id ? (
                               <>
                                 <button
@@ -1251,18 +1418,37 @@ export function LiveOperationsView({
                               </>
                             ) : (
                               <>
-                                {call.controlMode === 'human' && takeoverCall?.id !== call.id ? (
+                                {softphoneSession?.call.id !== call.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      ensureOperatorAccess(() =>
+                                        setSoftphoneSession({ call, mode: 'monitor' })
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                                  >
+                                    <Ear className="w-3 h-3" />
+                                    Listen In
+                                  </button>
+                                )}
+                                {call.controlMode === 'human' &&
+                                softphoneSession?.call.id !== call.id ? (
                                   <span className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-500">
                                     Owned by {call.operatorName || 'Staff'}
                                   </span>
                                 ) : (
                                   <button
                                     type="button"
-                                    onClick={() => setTakeoverCall(call)}
+                                    onClick={() =>
+                                      ensureOperatorAccess(() =>
+                                        setSoftphoneSession({ call, mode: 'takeover' })
+                                      )
+                                    }
                                     className="inline-flex items-center gap-1 px-3 py-1 text-[11px] font-medium rounded bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
                                   >
                                     <Headphones className="w-3 h-3" />
-                                    {takeoverCall?.id === call.id
+                                    {softphoneSession?.call.id === call.id
                                       ? 'Open Console'
                                       : call.controlMode === 'transfer_requested'
                                       ? 'Accept Transfer'
