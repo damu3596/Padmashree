@@ -148,6 +148,7 @@ import {
   getOperatorAuthStatus,
   isOperatorAuthRequired,
   listStaffAccounts,
+  updateStaffAccount,
   verifyOperatorToken,
 } from './server/operatorAuth';
 import {
@@ -1909,9 +1910,15 @@ async function startServer() {
   app.post('/api/telecmi/outbound', async (req, res) => {
     if (isOperatorAuthRequired()) {
       const token = extractOperatorBearerToken(req.headers.authorization);
-      if (!verifyOperatorToken(token)) {
+      const session = verifyOperatorToken(token);
+      if (!session) {
         return res.status(401).json({
           error: 'Please sign in with your staff account before placing outbound calls.',
+        });
+      }
+      if (session.role !== 'admin' && !session.allowedViews.includes('operations')) {
+        return res.status(403).json({
+          error: 'Your account does not have permission to place outbound calls.',
         });
       }
     }
@@ -2669,12 +2676,32 @@ async function startServer() {
       displayName?: unknown;
       password?: unknown;
       role?: unknown;
+      allowedViews?: unknown;
+      active?: unknown;
     };
     const result = createStaffAccount(body);
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error });
     }
     return res.status(201).json({ account: result.account });
+  });
+
+  app.put('/api/operator/auth/staff/:id', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    const body = (req.body ?? {}) as {
+      displayName?: unknown;
+      role?: unknown;
+      allowedViews?: unknown;
+      active?: unknown;
+      password?: unknown;
+    };
+    const requesterId = check.session?.userId || '';
+    const result = updateStaffAccount(String(req.params.id || ''), requesterId, body);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json({ account: result.account });
   });
 
   app.delete('/api/operator/auth/staff/:id', (req, res) => {
@@ -2686,6 +2713,27 @@ async function startServer() {
       return res.status(result.status).json({ error: result.error });
     }
     return res.json({ deleted: true });
+  });
+
+  app.get('/api/operator/system-status', (req, res) => {
+    const check = requireOperatorSession(req, res, { adminOnly: true });
+    if (!check) return;
+    const forwardedProto =
+      typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+        : '';
+    return res.json({
+      envAdminPasscodeSet: Boolean(process.env.OPERATOR_ADMIN_PASSCODE?.trim()),
+      geminiKeySet: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      crmKeySet: Boolean(process.env.EXT_API_PADMASHREE_CRM_KEY?.trim()),
+      telecmiConfigured: Boolean(
+        process.env.TELECMI_APP_ID?.trim() &&
+          process.env.TELECMI_APP_SECRET?.trim() &&
+          sanitizePhoneDigits(process.env.TELECMI_PHONE_NUMBER)
+      ),
+      sipBridgeTokenSet: Boolean(process.env.SIP_BRIDGE_TOKEN?.trim()),
+      httpsDetected: forwardedProto === 'https' || req.secure,
+    });
   });
 
   app.get('/api/operator/fallback', (req, res) => {
@@ -4302,9 +4350,15 @@ async function startServer() {
   app.post('/api/sip/outbound', async (req, res) => {
     if (isOperatorAuthRequired()) {
       const token = extractOperatorBearerToken(req.headers.authorization);
-      if (!verifyOperatorToken(token)) {
+      const session = verifyOperatorToken(token);
+      if (!session) {
         return res.status(401).json({
           error: 'Please sign in with your staff account before placing outbound calls.',
+        });
+      }
+      if (session.role !== 'admin' && !session.allowedViews.includes('operations')) {
+        return res.status(403).json({
+          error: 'Your account does not have permission to place outbound calls.',
         });
       }
     }

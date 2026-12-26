@@ -5,7 +5,9 @@ import { SipTrunkPanel } from './components/SipTrunkPanel';
 import { LeadsEnquiriesView } from './components/LeadsEnquiriesView';
 import { LiveOperationsView } from './components/LiveOperationsView';
 import { LiveVoiceStage } from './components/LiveVoiceStage';
+import { LoginPage } from './components/LoginPage';
 import { SessionHistoryView } from './components/SessionHistoryView';
+import { SettingsView } from './components/SettingsView';
 import { Sidebar, WorkspaceView } from './components/Sidebar';
 import { TelecmiPhonePanel } from './components/TelecmiPhonePanel';
 import { UsageBillingView } from './components/UsageBillingView';
@@ -16,6 +18,8 @@ import {
   CallSessionRecord,
   CustomerLead,
   LeadSyncConfig,
+  OperatorAuthStatus,
+  OperatorSessionInfo,
   PricingConfig,
   VoiceAgent,
 } from './types/agent';
@@ -175,6 +179,81 @@ export default function App() {
   );
   const [latestCompletedCall, setLatestCompletedCall] =
     useState<CallSessionRecord | null>(null);
+  const [authStatus, setAuthStatus] = useState<OperatorAuthStatus | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  // Session token lives strictly in React memory (never persisted to localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [operatorSession, setOperatorSession] = useState<OperatorSessionInfo | null>(null);
+  const [skippedClaimPrompt, setSkippedClaimPrompt] = useState(false);
+  const [showClaimLoginScreen, setShowClaimLoginScreen] = useState(false);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/operator/auth/status');
+      if (res.ok) {
+        setAuthStatus((await res.json()) as OperatorAuthStatus);
+      }
+    } catch {
+      // ignore transient network error
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const allowedViews: WorkspaceView[] | undefined = operatorSession
+    ? operatorSession.role === 'admin'
+      ? undefined
+      : operatorSession.allowedViews
+    : undefined;
+
+  const canAccessView = useCallback(
+    (view: WorkspaceView) => {
+      if (!allowedViews) return true;
+      return allowedViews.includes(view);
+    },
+    [allowedViews]
+  );
+
+  // If a signed-in user loses access to the currently active tab, route to their first allowed tab
+  useEffect(() => {
+    if (allowedViews && !allowedViews.includes(activeView)) {
+      setActiveView(allowedViews[0] ?? 'operations');
+    }
+  }, [activeView, allowedViews]);
+
+  const handleAuthenticated = useCallback(
+    (token: string, session: OperatorSessionInfo) => {
+      setAuthToken(token);
+      setOperatorSession(session);
+      setShowClaimLoginScreen(false);
+      setSkippedClaimPrompt(true);
+      void refreshAuthStatus();
+      if (session.role !== 'admin' && !session.allowedViews.includes(activeView)) {
+        setActiveView(session.allowedViews[0] ?? 'operations');
+      }
+    },
+    [activeView, refreshAuthStatus]
+  );
+
+  const handleSignOut = useCallback(() => {
+    setAuthToken(null);
+    setOperatorSession(null);
+    setShowClaimLoginScreen(false);
+    setActiveView('operations');
+  }, []);
+
+  const handleChangeViewGuarded = useCallback(
+    (view: WorkspaceView) => {
+      if (canAccessView(view)) {
+        setActiveView(view);
+      }
+    },
+    [canAccessView]
+  );
 
   const selectedAgent =
     agents.find((a) => a.id === selectedAgentId) ?? agents[0];
@@ -455,6 +534,36 @@ export default function App() {
     }
   };
 
+  // Full-screen Login / First-Run Setup Gate
+  if (!authChecked) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-[#F8F9FA] text-sm text-slate-500">
+        Loading Cadence...
+      </div>
+    );
+  }
+
+  if (
+    authStatus &&
+    ((authStatus.authRequired && !operatorSession) ||
+      (authStatus.canClaimAdmin && (!skippedClaimPrompt || showClaimLoginScreen) && !operatorSession))
+  ) {
+    return (
+      <LoginPage
+        authStatus={authStatus}
+        onAuthenticated={handleAuthenticated}
+        onContinueUnclaimed={
+          authStatus.canClaimAdmin
+            ? () => {
+                setSkippedClaimPrompt(true);
+                setShowClaimLoginScreen(false);
+              }
+            : undefined
+        }
+      />
+    );
+  }
+
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[#F8F9FA] text-[#0F172A]">
       {/* Sidebar navigation */}
@@ -462,6 +571,9 @@ export default function App() {
         agents={agents}
         selectedAgentId={selectedAgent.id}
         activeView={activeView}
+        allowedViews={allowedViews}
+        currentUser={operatorSession}
+        authRequired={Boolean(authStatus?.authRequired)}
         leadsCount={leads.length}
         historyCount={allRecordedCalls.length}
         liveConcurrentCount={Math.max(
@@ -476,7 +588,9 @@ export default function App() {
           liveSession.clearTranscript();
         }}
         onCreateAgent={handleCreateAgent}
-        onChangeView={setActiveView}
+        onChangeView={handleChangeViewGuarded}
+        onSignOut={operatorSession ? handleSignOut : undefined}
+        onOpenLoginSetup={() => setShowClaimLoginScreen(true)}
       />
 
       {/* Main studio column */}
@@ -505,6 +619,8 @@ export default function App() {
                   ? 'Telephony'
                   : activeView === 'billing'
                   ? 'Billing'
+                  : activeView === 'settings'
+                  ? 'Admin'
                   : 'Workspace'}
               </span>
               <span aria-hidden="true" className="text-slate-300 shrink-0">
@@ -523,6 +639,8 @@ export default function App() {
                   ? 'SIP Trunk'
                   : activeView === 'billing'
                   ? 'Usage & Charges (INR)'
+                  : activeView === 'settings'
+                  ? 'Settings & Users'
                   : 'Call Recordings'}
               </h1>
               {activeView === 'studio' && (
@@ -551,27 +669,29 @@ export default function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={handlePrimaryCallAction}
-              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 ${
-                isCallActive
-                  ? 'bg-[#DC2626] text-white hover:bg-[#B91C1C] focus-visible:outline-[#DC2626]'
-                  : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8] focus-visible:outline-[#2563EB]'
-              }`}
-            >
-              {isCallActive ? (
-                <>
-                  <PhoneOff className="w-3.5 h-3.5 shrink-0" />
-                  End Call
-                </>
-              ) : (
-                <>
-                  <Phone className="w-3.5 h-3.5 shrink-0" />
-                  Test Live Call
-                </>
-              )}
-            </button>
+            {canAccessView('studio') && (
+              <button
+                type="button"
+                onClick={handlePrimaryCallAction}
+                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                  isCallActive
+                    ? 'bg-[#DC2626] text-white hover:bg-[#B91C1C] focus-visible:outline-[#DC2626]'
+                    : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8] focus-visible:outline-[#2563EB]'
+                }`}
+              >
+                {isCallActive ? (
+                  <>
+                    <PhoneOff className="w-3.5 h-3.5 shrink-0" />
+                    End Call
+                  </>
+                ) : (
+                  <>
+                    <Phone className="w-3.5 h-3.5 shrink-0" />
+                    Test Live Call
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </header>
 
@@ -609,21 +729,33 @@ export default function App() {
             agents={agents}
             recordedCalls={allRecordedCalls}
             pricing={pricing}
+            externalAuthStatus={authStatus}
+            externalAuthToken={authToken}
+            externalOperatorSession={operatorSession}
+            onExternalSessionChange={(token, session) => {
+              setAuthToken(token);
+              setOperatorSession(session);
+            }}
+            onExternalAuthRefresh={refreshAuthStatus}
+            onOpenSettings={
+              canAccessView('settings') ? () => setActiveView('settings') : undefined
+            }
             onStartQuickCall={(agentId) => {
               const target =
                 (agentId ? agents.find((a) => a.id === agentId) : selectedAgent) ??
                 selectedAgent;
-              if (target) {
+              if (target && canAccessView('studio')) {
                 setSelectedAgentId(target.id);
                 setActiveView('studio');
                 setMobilePane('stage');
                 void liveSession.startCall(target);
               }
             }}
-            onOpenTelecmi={() => setActiveView('telecmi')}
-            onOpenBilling={() => setActiveView('billing')}
+            onOpenTelecmi={() => handleChangeViewGuarded('telecmi')}
+            onOpenBilling={() => handleChangeViewGuarded('billing')}
             onOpenRecording={handleOpenRecording}
             onSelectAgentInStudio={(agentId) => {
+              if (!canAccessView('studio')) return;
               setSelectedAgentId(agentId);
               setActiveView('studio');
             }}
@@ -714,6 +846,19 @@ export default function App() {
             onOpenStudio={() => setActiveView('studio')}
             onOpenRecording={handleOpenRecording}
           />
+        ) : activeView === 'settings' ? (
+          <SettingsView
+            authStatus={authStatus}
+            session={operatorSession}
+            authToken={authToken}
+            pricing={pricing}
+            onChangePricing={setPricing}
+            onSessionChange={(token, session) => {
+              setAuthToken(token);
+              setOperatorSession(session);
+            }}
+            onAuthStatusRefresh={refreshAuthStatus}
+          />
         ) : (
           <SessionHistoryView
             key={focusedCallId ?? 'all-recordings'}
@@ -724,7 +869,7 @@ export default function App() {
             onRefresh={() => void fetchServerCalls()}
             onAnalyzeCall={handleAnalyzeCall}
             onDeleteSession={(id) => void handleDeleteCall(id)}
-            onOpenStudio={() => setActiveView('studio')}
+            onOpenStudio={() => handleChangeViewGuarded('studio')}
           />
         )}
       </div>

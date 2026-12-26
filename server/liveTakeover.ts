@@ -338,6 +338,14 @@ export class LiveTakeoverRegistry {
         });
         return false;
       }
+      if (session.role !== 'admin' && !session.allowedViews.includes('operations')) {
+        sendJsonSafe(ws, {
+          type: 'operator_error',
+          code: 'FORBIDDEN',
+          message: 'Your account does not have Live Operations access.',
+        });
+        return false;
+      }
       this.authenticatedSockets.add(ws);
       this.socketVerifiedName.set(ws, session.displayName);
       return true;

@@ -1,14 +1,32 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { OperatorRole, WorkspaceViewId } from '../src/types/agent';
 
-export type OperatorRole = 'admin' | 'operator';
+export const ALL_WORKSPACE_VIEWS: WorkspaceViewId[] = [
+  'operations',
+  'leads',
+  'studio',
+  'telecmi',
+  'sip_trunk',
+  'billing',
+  'history',
+  'settings',
+];
+
+export const DEFAULT_OPERATOR_VIEWS: WorkspaceViewId[] = [
+  'operations',
+  'leads',
+  'history',
+];
 
 export interface StaffAccountRecord {
   id: string;
   username: string;
   displayName: string;
   role: OperatorRole;
+  allowedViews: WorkspaceViewId[];
+  active: boolean;
   salt: string;
   hash: string;
   createdAt: string;
@@ -19,6 +37,8 @@ export interface StaffAccountPublic {
   username: string;
   displayName: string;
   role: OperatorRole;
+  allowedViews: WorkspaceViewId[];
+  active: boolean;
   createdAt: string;
 }
 
@@ -27,6 +47,7 @@ export interface OperatorAuthSession {
   username: string;
   displayName: string;
   role: OperatorRole;
+  allowedViews: WorkspaceViewId[];
   source: 'env_admin' | 'account';
   exp: number;
 }
@@ -58,6 +79,32 @@ function ensureDataDir(): void {
   }
 }
 
+function sanitizeAllowedViews(raw: unknown, role: OperatorRole): WorkspaceViewId[] {
+  if (role === 'admin') {
+    return [...ALL_WORKSPACE_VIEWS];
+  }
+  if (!Array.isArray(raw)) {
+    return [...DEFAULT_OPERATOR_VIEWS];
+  }
+  const allowedSet = new Set<string>(ALL_WORKSPACE_VIEWS);
+  const filtered = Array.from(
+    new Set(
+      raw.filter((v): v is WorkspaceViewId => typeof v === 'string' && allowedSet.has(v))
+    )
+  );
+  return filtered.length > 0 ? filtered : ['operations'];
+}
+
+function normalizeAccount(raw: StaffAccountRecord): StaffAccountRecord {
+  const role: OperatorRole = raw.role === 'admin' ? 'admin' : 'operator';
+  return {
+    ...raw,
+    role,
+    allowedViews: sanitizeAllowedViews(raw.allowedViews, role),
+    active: raw.active !== false,
+  };
+}
+
 function loadAuthFile(): StoredAuthFile {
   try {
     if (!fs.existsSync(AUTH_FILE)) {
@@ -67,10 +114,18 @@ function loadAuthFile(): StoredAuthFile {
     const parsed = JSON.parse(raw) as Partial<StoredAuthFile>;
     if (Array.isArray(parsed.accounts)) {
       return {
-        accounts: parsed.accounts.filter(
-          (a): a is StaffAccountRecord =>
-            Boolean(a && typeof a.id === 'string' && typeof a.username === 'string' && typeof a.hash === 'string' && typeof a.salt === 'string')
-        ),
+        accounts: parsed.accounts
+          .filter(
+            (a): a is StaffAccountRecord =>
+              Boolean(
+                a &&
+                  typeof a.id === 'string' &&
+                  typeof a.username === 'string' &&
+                  typeof a.hash === 'string' &&
+                  typeof a.salt === 'string'
+              )
+          )
+          .map(normalizeAccount),
       };
     }
   } catch {
@@ -129,6 +184,18 @@ function getEnvAdminPasscode(): string {
   return process.env.OPERATOR_ADMIN_PASSCODE?.trim() || '';
 }
 
+function toPublicAccount(record: StaffAccountRecord): StaffAccountPublic {
+  return {
+    id: record.id,
+    username: record.username,
+    displayName: record.displayName,
+    role: record.role,
+    allowedViews: record.allowedViews,
+    active: record.active,
+    createdAt: record.createdAt,
+  };
+}
+
 export function getOperatorAuthStatus(): OperatorAuthStatus {
   const envAdminConfigured = getEnvAdminPasscode().length > 0;
   const { accounts } = loadAuthFile();
@@ -147,13 +214,7 @@ export function isOperatorAuthRequired(): boolean {
 }
 
 export function listStaffAccounts(): StaffAccountPublic[] {
-  return loadAuthFile().accounts.map(({ id, username, displayName, role, createdAt }) => ({
-    id,
-    username,
-    displayName,
-    role,
-    createdAt,
-  }));
+  return loadAuthFile().accounts.map(toPublicAccount);
 }
 
 export function signOperatorSession(session: Omit<OperatorAuthSession, 'exp'>): {
@@ -191,23 +252,30 @@ export function verifyOperatorToken(rawToken: string | null | undefined): Operat
   if (!timingSafeTextEqual(expectedSig, providedSig)) return null;
 
   try {
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as OperatorAuthSession;
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as OperatorAuthSession;
     if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
       return null;
     }
     if (parsed.source === 'env_admin') {
       if (!getEnvAdminPasscode()) return null;
-      return parsed;
+      return {
+        ...parsed,
+        role: 'admin',
+        allowedViews: [...ALL_WORKSPACE_VIEWS],
+      };
     }
-    // Verify account still exists in store so deleting a staff member immediately revokes access
+    // Verify live account status & permissions so disabling/updating takes effect immediately
     const { accounts } = loadAuthFile();
     const match = accounts.find((a) => a.id === parsed.userId);
-    if (!match) return null;
+    if (!match || !match.active) return null;
     return {
       userId: match.id,
       username: match.username,
       displayName: match.displayName,
       role: match.role,
+      allowedViews: match.allowedViews,
       source: 'account',
       exp: parsed.exp,
     };
@@ -227,7 +295,9 @@ export function claimInitialAdminAccount(input: {
   username?: unknown;
   displayName?: unknown;
   password?: unknown;
-}): { ok: true; token: string; session: OperatorAuthSession } | { ok: false; status: number; error: string } {
+}):
+  | { ok: true; token: string; session: OperatorAuthSession }
+  | { ok: false; status: number; error: string } {
   const status = getOperatorAuthStatus();
   if (!status.canClaimAdmin) {
     return {
@@ -256,6 +326,8 @@ export function claimInitialAdminAccount(input: {
     username,
     displayName,
     role: 'admin',
+    allowedViews: [...ALL_WORKSPACE_VIEWS],
+    active: true,
     salt,
     hash,
     createdAt: new Date().toISOString(),
@@ -267,6 +339,7 @@ export function claimInitialAdminAccount(input: {
     username: record.username,
     displayName: record.displayName,
     role: record.role,
+    allowedViews: record.allowedViews,
     source: 'account',
   });
   return { ok: true, ...signed };
@@ -293,6 +366,7 @@ export function authenticateOperator(input: {
         username: 'admin',
         displayName,
         role: 'admin',
+        allowedViews: [...ALL_WORKSPACE_VIEWS],
         source: 'env_admin',
       });
       return { ok: true, ...signed };
@@ -302,11 +376,15 @@ export function authenticateOperator(input: {
   const { accounts } = loadAuthFile();
   const account = accounts.find((a) => a.username === username);
   if (account && verifyPassword(password, account.salt, account.hash)) {
+    if (!account.active) {
+      return { ok: false, error: 'This account has been disabled by an administrator.' };
+    }
     const signed = signOperatorSession({
       userId: account.id,
       username: account.username,
       displayName: account.displayName,
       role: account.role,
+      allowedViews: account.allowedViews,
       source: 'account',
     });
     return { ok: true, ...signed };
@@ -320,6 +398,8 @@ export function createStaffAccount(input: {
   displayName?: unknown;
   password?: unknown;
   role?: unknown;
+  allowedViews?: unknown;
+  active?: unknown;
 }): { ok: true; account: StaffAccountPublic } | { ok: false; status: number; error: string } {
   const username = sanitizeUsername(input.username);
   const password = typeof input.password === 'string' ? input.password : '';
@@ -327,10 +407,18 @@ export function createStaffAccount(input: {
   const displayName = sanitizeDisplayName(input.displayName, username);
 
   if (username.length < 3) {
-    return { ok: false, status: 400, error: 'Username must be at least 3 characters (letters, numbers, ., _, -, @).' };
+    return {
+      ok: false,
+      status: 400,
+      error: 'Username must be at least 3 characters (letters, numbers, ., _, -, @).',
+    };
   }
   if (username === 'admin' && getEnvAdminPasscode()) {
-    return { ok: false, status: 409, error: 'The "admin" username is reserved by OPERATOR_ADMIN_PASSCODE.' };
+    return {
+      ok: false,
+      status: 409,
+      error: 'The "admin" username is reserved by OPERATOR_ADMIN_PASSCODE.',
+    };
   }
   if (password.length < 8) {
     return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
@@ -347,6 +435,8 @@ export function createStaffAccount(input: {
     username,
     displayName,
     role,
+    allowedViews: sanitizeAllowedViews(input.allowedViews, role),
+    active: input.active !== false,
     salt,
     hash,
     createdAt: new Date().toISOString(),
@@ -354,16 +444,72 @@ export function createStaffAccount(input: {
   data.accounts.push(record);
   saveAuthFile(data);
 
-  return {
-    ok: true,
-    account: {
-      id: record.id,
-      username: record.username,
-      displayName: record.displayName,
-      role: record.role,
-      createdAt: record.createdAt,
-    },
+  return { ok: true, account: toPublicAccount(record) };
+}
+
+export function updateStaffAccount(
+  id: string,
+  requesterUserId: string,
+  input: {
+    displayName?: unknown;
+    role?: unknown;
+    allowedViews?: unknown;
+    active?: unknown;
+    password?: unknown;
+  }
+): { ok: true; account: StaffAccountPublic } | { ok: false; status: number; error: string } {
+  const data = loadAuthFile();
+  const idx = data.accounts.findIndex((a) => a.id === id);
+  if (idx < 0) {
+    return { ok: false, status: 404, error: 'Staff account not found.' };
+  }
+
+  const current = data.accounts[idx];
+  const nextRole: OperatorRole =
+    input.role === 'admin' || input.role === 'operator' ? input.role : current.role;
+  const nextActive =
+    typeof input.active === 'boolean' ? input.active : current.active;
+
+  // Prevent locking yourself out
+  if (current.id === requesterUserId) {
+    if (!nextActive) {
+      return { ok: false, status: 400, error: 'You cannot disable your own signed-in account.' };
+    }
+    if (nextRole !== 'admin') {
+      return { ok: false, status: 400, error: 'You cannot remove Admin role from your own account.' };
+    }
+  }
+
+  let nextSalt = current.salt;
+  let nextHash = current.hash;
+  if (typeof input.password === 'string' && input.password.length > 0) {
+    if (input.password.length < 8) {
+      return { ok: false, status: 400, error: 'New password must be at least 8 characters.' };
+    }
+    const hashed = hashPassword(input.password);
+    nextSalt = hashed.salt;
+    nextHash = hashed.hash;
+  }
+
+  const updated: StaffAccountRecord = {
+    ...current,
+    displayName:
+      input.displayName !== undefined
+        ? sanitizeDisplayName(input.displayName, current.displayName)
+        : current.displayName,
+    role: nextRole,
+    allowedViews:
+      input.allowedViews !== undefined || nextRole !== current.role
+        ? sanitizeAllowedViews(input.allowedViews ?? current.allowedViews, nextRole)
+        : current.allowedViews,
+    active: nextActive,
+    salt: nextSalt,
+    hash: nextHash,
   };
+
+  data.accounts[idx] = updated;
+  saveAuthFile(data);
+  return { ok: true, account: toPublicAccount(updated) };
 }
 
 export function deleteStaffAccount(
@@ -376,7 +522,11 @@ export function deleteStaffAccount(
     return { ok: false, status: 404, error: 'Staff account not found.' };
   }
   if (data.accounts[idx].id === requesterUserId) {
-    return { ok: false, status: 400, error: 'You cannot delete the account you are currently signed in with.' };
+    return {
+      ok: false,
+      status: 400,
+      error: 'You cannot delete the account you are currently signed in with.',
+    };
   }
   data.accounts.splice(idx, 1);
   saveAuthFile(data);

@@ -44,6 +44,12 @@ interface LiveOperationsViewProps {
   agents: VoiceAgent[];
   recordedCalls: CallSessionRecord[];
   pricing: PricingConfig;
+  externalAuthStatus?: OperatorAuthStatus | null;
+  externalAuthToken?: string | null;
+  externalOperatorSession?: OperatorSessionInfo | null;
+  onExternalSessionChange?: (token: string | null, session: OperatorSessionInfo | null) => void;
+  onExternalAuthRefresh?: () => Promise<void>;
+  onOpenSettings?: () => void;
   onStartQuickCall: (agentId?: string) => void;
   onOpenTelecmi: () => void;
   onOpenBilling: () => void;
@@ -84,6 +90,12 @@ export function LiveOperationsView({
   agents,
   recordedCalls,
   pricing,
+  externalAuthStatus,
+  externalAuthToken,
+  externalOperatorSession,
+  onExternalSessionChange,
+  onExternalAuthRefresh,
+  onOpenSettings,
   onStartQuickCall,
   onOpenTelecmi,
   onOpenBilling,
@@ -115,10 +127,24 @@ export function LiveOperationsView({
   const [confirmHangupId, setConfirmHangupId] = useState<string | null>(null);
   const [dialpadOpen, setDialpadOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'fallback' | 'access' | null>(null);
-  const [authStatus, setAuthStatus] = useState<OperatorAuthStatus | null>(null);
+  const [authStatusLocal, setAuthStatusLocal] = useState<OperatorAuthStatus | null>(null);
   // Kept strictly in React memory (never persisted to localStorage/sessionStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [operatorSession, setOperatorSession] = useState<OperatorSessionInfo | null>(null);
+  const [authTokenLocal, setAuthTokenLocal] = useState<string | null>(null);
+  const [operatorSessionLocal, setOperatorSessionLocal] = useState<OperatorSessionInfo | null>(null);
+
+  const authStatus = externalAuthStatus !== undefined ? externalAuthStatus : authStatusLocal;
+  const authToken = externalAuthToken !== undefined ? externalAuthToken : authTokenLocal;
+  const operatorSession =
+    externalOperatorSession !== undefined ? externalOperatorSession : operatorSessionLocal;
+
+  const setSharedSession = (token: string | null, session: OperatorSessionInfo | null) => {
+    if (onExternalSessionChange) {
+      onExternalSessionChange(token, session);
+    } else {
+      setAuthTokenLocal(token);
+      setOperatorSessionLocal(session);
+    }
+  };
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -139,19 +165,25 @@ export function LiveOperationsView({
   }, []);
 
   const refreshAuthStatus = useCallback(async () => {
+    if (onExternalAuthRefresh) {
+      await onExternalAuthRefresh();
+      return;
+    }
     try {
       const res = await fetch('/api/operator/auth/status');
       if (res.ok) {
-        setAuthStatus((await res.json()) as OperatorAuthStatus);
+        setAuthStatusLocal((await res.json()) as OperatorAuthStatus);
       }
     } catch {
       // ignore transient error
     }
-  }, []);
+  }, [onExternalAuthRefresh]);
 
   useEffect(() => {
-    void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+    if (externalAuthStatus === undefined) {
+      void refreshAuthStatus();
+    }
+  }, [externalAuthStatus, refreshAuthStatus]);
 
   const effectiveOperatorName = operatorSession?.displayName || operatorName;
 
@@ -616,9 +648,15 @@ export function LiveOperationsView({
             </button>
             <button
               type="button"
-              onClick={() =>
-                setSettingsTab(authStatus?.authRequired && !operatorSession ? 'access' : 'fallback')
-              }
+              onClick={() => {
+                if (onOpenSettings && operatorSession?.role === 'admin') {
+                  onOpenSettings();
+                } else {
+                  setSettingsTab(
+                    authStatus?.authRequired && !operatorSession ? 'access' : 'fallback'
+                  );
+                }
+              }}
               className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                 authStatus?.authRequired && !operatorSession
                   ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
@@ -720,8 +758,7 @@ export function LiveOperationsView({
             session={operatorSession}
             authToken={authToken}
             onSessionChange={(token, session) => {
-              setAuthToken(token);
-              setOperatorSession(session);
+              setSharedSession(token, session);
             }}
             onAuthStatusRefresh={refreshAuthStatus}
             onClose={() => setSettingsTab(null)}

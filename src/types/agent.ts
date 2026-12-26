@@ -220,6 +220,16 @@ export interface ActiveCallSnapshot {
 
 export type OperatorRole = 'admin' | 'operator';
 
+export type WorkspaceViewId =
+  | 'operations'
+  | 'leads'
+  | 'studio'
+  | 'telecmi'
+  | 'sip_trunk'
+  | 'billing'
+  | 'history'
+  | 'settings';
+
 export interface OperatorAuthStatus {
   authRequired: boolean;
   envAdminConfigured: boolean;
@@ -232,6 +242,7 @@ export interface OperatorSessionInfo {
   username: string;
   displayName: string;
   role: OperatorRole;
+  allowedViews: WorkspaceViewId[];
   source: 'env_admin' | 'account';
   exp: number;
 }
@@ -241,7 +252,18 @@ export interface StaffAccountPublic {
   username: string;
   displayName: string;
   role: OperatorRole;
+  allowedViews: WorkspaceViewId[];
+  active: boolean;
   createdAt: string;
+}
+
+export interface OperatorSystemStatus {
+  envAdminPasscodeSet: boolean;
+  geminiKeySet: boolean;
+  crmKeySet: boolean;
+  telecmiConfigured: boolean;
+  sipBridgeTokenSet: boolean;
+  httpsDetected: boolean;
 }
 
 export interface MobileFallbackSettings {
