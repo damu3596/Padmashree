@@ -61,6 +61,7 @@ import {
   validateSafeWebhookUrl,
 } from './server/leadSync';
 import {
+  checkToolEnvVarStatus,
   executeExternalToolWebhook,
   sanitizeAgentTools,
   sanitizeToolWebhookConfig,
@@ -1627,7 +1628,21 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 1a. Test an external REST API / webhook configured on an Agent Tool
+  // 1a. Check whether an allowlisted tool secret env var is configured (boolean only, never returns the secret)
+  app.get('/api/tools/env-status', (req, res) => {
+    const rawName = typeof req.query.name === 'string' ? req.query.name : '';
+    const status = checkToolEnvVarStatus(rawName);
+    if (!status.valid) {
+      return res.status(400).json({
+        ...status,
+        error:
+          'Env variable name must start with CALCULATOR_, TOOL_API_, ESTIMATOR_, or EXT_API_.',
+      });
+    }
+    return res.json(status);
+  });
+
+  // 1b. Test an external REST API / webhook configured on an Agent Tool
   app.post('/api/tools/test-webhook', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const webhook = sanitizeToolWebhookConfig(body.webhook ?? body);

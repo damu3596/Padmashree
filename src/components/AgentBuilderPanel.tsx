@@ -6,8 +6,10 @@ import {
   Download,
   Globe,
   Loader2,
+  Pencil,
   Play,
   Plus,
+  RefreshCw,
   Square,
   Trash2,
   Wand2,
@@ -88,9 +90,14 @@ export function AgentBuilderPanel({
   const [newToolAuthEnvVar, setNewToolAuthEnvVar] = useState('');
   const [newToolTimeoutMs, setNewToolTimeoutMs] = useState(5000);
 
-  // Per-tool webhook editor & test state
+  // Per-tool definition, webhook editor, env status & test state
+  const [editingToolDefId, setEditingToolDefId] = useState<string | null>(null);
   const [editingWebhookToolId, setEditingWebhookToolId] = useState<string | null>(null);
   const [testingToolId, setTestingToolId] = useState<string | null>(null);
+  const [envStatuses, setEnvStatuses] = useState<
+    Record<string, { checking: boolean; valid?: boolean; configured?: boolean; error?: string }>
+  >({});
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
     Record<
       string,
@@ -301,6 +308,54 @@ export function AgentBuilderPanel({
       'tools',
       agent.tools.map((t) => (t.id === toolId ? { ...t, webhook } : t))
     );
+  };
+
+  const handleUpdateToolDef = (
+    toolId: string,
+    patch: Partial<Pick<AgentTool, 'description' | 'parameters'>>
+  ) => {
+    updateField(
+      'tools',
+      agent.tools.map((t) => (t.id === toolId ? { ...t, ...patch } : t))
+    );
+  };
+
+  const checkEnvVarStatus = async (envVarName?: string) => {
+    const clean = (envVarName ?? '').trim().toUpperCase();
+    if (!clean) return;
+    setEnvStatuses((prev) => ({ ...prev, [clean]: { checking: true } }));
+    try {
+      const res = await fetch(`/api/tools/env-status?name=${encodeURIComponent(clean)}`);
+      const data = (await res.json()) as {
+        valid?: boolean;
+        configured?: boolean;
+        error?: string;
+      };
+      setEnvStatuses((prev) => ({
+        ...prev,
+        [clean]: {
+          checking: false,
+          valid: Boolean(data.valid),
+          configured: Boolean(data.configured),
+          error: data.error,
+        },
+      }));
+    } catch {
+      setEnvStatuses((prev) => ({
+        ...prev,
+        [clean]: { checking: false, error: 'Could not check server status.' },
+      }));
+    }
+  };
+
+  const copySnippet = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(id);
+      setTimeout(() => setCopiedKey((prev) => (prev === id ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
   };
 
   const handleTestToolWebhook = async (tool: AgentTool) => {
@@ -1212,9 +1267,12 @@ export function AgentBuilderPanel({
                 ) : (
                   <div className="divide-y divide-slate-200">
                     {agent.tools.map((tool) => {
+                      const isEditingDef = editingToolDefId === tool.id;
                       const isEditingApi = editingWebhookToolId === tool.id;
                       const testOutcome = testResults[tool.id];
                       const isTesting = testingToolId === tool.id;
+                      const envVarKey = tool.webhook?.authEnvVar?.trim().toUpperCase() || '';
+                      const envStatus = envVarKey ? envStatuses[envVarKey] : undefined;
                       return (
                         <div key={tool.id} className="px-6 py-4 space-y-3">
                           <div className="flex items-start justify-between gap-4">
@@ -1272,11 +1330,34 @@ export function AgentBuilderPanel({
                                 type="button"
                                 disabled={isCallActive}
                                 onClick={() =>
-                                  setEditingWebhookToolId((prev) =>
+                                  setEditingToolDefId((prev) =>
                                     prev === tool.id ? null : tool.id
                                   )
                                 }
-                                className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 transition-colors whitespace-nowrap"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap disabled:opacity-40 ${
+                                  isEditingDef
+                                    ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
+                                    : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                                }`}
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit Tool
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isCallActive}
+                                onClick={() => {
+                                  const next = editingWebhookToolId === tool.id ? null : tool.id;
+                                  setEditingWebhookToolId(next);
+                                  if (next && tool.webhook?.authEnvVar) {
+                                    void checkEnvVarStatus(tool.webhook.authEnvVar);
+                                  }
+                                }}
+                                className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap disabled:opacity-40 ${
+                                  isEditingApi
+                                    ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
+                                    : 'border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                                }`}
                               >
                                 {tool.webhook?.url ? 'Edit API' : 'Connect API'}
                               </button>
@@ -1302,6 +1383,153 @@ export function AgentBuilderPanel({
                               </button>
                             </div>
                           </div>
+
+                          {isEditingDef && (
+                            <div className="ml-7 p-3.5 bg-[#F8F9FA] border border-slate-200 rounded-lg space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-slate-700">
+                                  Edit Description &amp; Parameters ({tool.name})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingToolDefId(null)}
+                                  className="text-[11px] font-medium text-slate-500 hover:text-slate-900"
+                                >
+                                  Done
+                                </button>
+                              </div>
+
+                              <div className="space-y-1">
+                                <label className="block text-[11px] font-medium text-slate-600">
+                                  Tool Description &amp; Allowed Options (sent to AI)
+                                </label>
+                                <textarea
+                                  rows={5}
+                                  maxLength={1800}
+                                  value={tool.description}
+                                  onChange={(e) =>
+                                    handleUpdateToolDef(tool.id, { description: e.target.value })
+                                  }
+                                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB] resize-y"
+                                />
+                                <p className="text-[11px] text-slate-400">
+                                  {tool.description.length}/1800 characters — click &ldquo;Save Agent&rdquo; in the top bar after editing.
+                                </p>
+                              </div>
+
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[11px] font-medium text-slate-600">
+                                    Parameters ({tool.parameters.length})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdateToolDef(tool.id, {
+                                        parameters: [
+                                          ...tool.parameters,
+                                          {
+                                            name: '',
+                                            type: 'STRING',
+                                            description: '',
+                                            required: false,
+                                          },
+                                        ],
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] hover:text-[#1D4ED8]"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    Add parameter
+                                  </button>
+                                </div>
+
+                                <div className="space-y-2">
+                                  {tool.parameters.map((param, pIdx) => (
+                                    <div
+                                      key={pIdx}
+                                      className="grid grid-cols-12 gap-2 items-start bg-white border border-slate-200 rounded-md p-2"
+                                    >
+                                      <input
+                                        type="text"
+                                        placeholder="name"
+                                        value={param.name}
+                                        onChange={(e) => {
+                                          const next = [...tool.parameters];
+                                          next[pIdx] = {
+                                            ...param,
+                                            name: e.target.value.replace(/[^a-zA-Z0-9_]/g, ''),
+                                          };
+                                          handleUpdateToolDef(tool.id, { parameters: next });
+                                        }}
+                                        className="col-span-3 px-2 py-1 text-[11px] font-mono border border-slate-200 rounded"
+                                      />
+                                      <select
+                                        value={param.type}
+                                        onChange={(e) => {
+                                          const next = [...tool.parameters];
+                                          next[pIdx] = {
+                                            ...param,
+                                            type: e.target.value as ToolParameter['type'],
+                                          };
+                                          handleUpdateToolDef(tool.id, { parameters: next });
+                                        }}
+                                        className="col-span-2 px-1.5 py-1 text-[11px] border border-slate-200 rounded bg-white"
+                                      >
+                                        <option value="STRING">STRING</option>
+                                        <option value="NUMBER">NUMBER</option>
+                                        <option value="BOOLEAN">BOOLEAN</option>
+                                      </select>
+                                      <input
+                                        type="text"
+                                        maxLength={600}
+                                        placeholder="Allowed values / description"
+                                        value={param.description}
+                                        onChange={(e) => {
+                                          const next = [...tool.parameters];
+                                          next[pIdx] = { ...param, description: e.target.value };
+                                          handleUpdateToolDef(tool.id, { parameters: next });
+                                        }}
+                                        className="col-span-5 px-2 py-1 text-[11px] border border-slate-200 rounded"
+                                      />
+                                      <div className="col-span-2 flex items-center justify-end gap-1.5 pt-1">
+                                        <label
+                                          className="inline-flex items-center gap-1 text-[10px] text-slate-600 cursor-pointer"
+                                          title="Required"
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={param.required}
+                                            onChange={(e) => {
+                                              const next = [...tool.parameters];
+                                              next[pIdx] = { ...param, required: e.target.checked };
+                                              handleUpdateToolDef(tool.id, { parameters: next });
+                                            }}
+                                            className="rounded border-slate-300 text-[#2563EB]"
+                                          />
+                                          Req
+                                        </label>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove parameter ${param.name || pIdx + 1}`}
+                                          onClick={() =>
+                                            handleUpdateToolDef(tool.id, {
+                                              parameters: tool.parameters.filter(
+                                                (_, i) => i !== pIdx
+                                              ),
+                                            })
+                                          }
+                                          className="p-0.5 text-slate-400 hover:text-[#DC2626]"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )}
 
                           {isEditingApi && (
                             <div className="ml-7 p-3.5 bg-[#F8F9FA] border border-slate-200 rounded-lg space-y-3">
@@ -1454,8 +1682,66 @@ export function AgentBuilderPanel({
                                   />
                                 </div>
                               </div>
+                              {envVarKey && (
+                                <div
+                                  className={`p-2.5 rounded-md border text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                                    envStatus?.configured
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {envStatus?.checking ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                    ) : envStatus?.configured ? (
+                                      <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    ) : (
+                                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    )}
+                                    <span>
+                                      {envStatus?.checking
+                                        ? `Checking ${envVarKey}…`
+                                        : envStatus?.configured
+                                        ? `${envVarKey} is configured on the server.`
+                                        : envStatus?.error
+                                        ? envStatus.error
+                                        : `${envVarKey} is not set yet. Add it in Settings → Secrets (AI Studio) or /opt/cadence/.env on your VPS, then restart cadence.`}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {!envStatus?.configured && !envStatus?.checking && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void copySnippet(
+                                            `env-${tool.id}`,
+                                            `${envVarKey}=YOUR_NEW_RANDOM_KEY`
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 bg-white text-amber-900 hover:bg-amber-100"
+                                      >
+                                        {copiedKey === `env-${tool.id}` ? (
+                                          <Check className="w-3 h-3" />
+                                        ) : (
+                                          <Copy className="w-3 h-3" />
+                                        )}
+                                        {copiedKey === `env-${tool.id}` ? 'Copied' : 'Copy .env line'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={envStatus?.checking}
+                                      onClick={() => void checkEnvVarStatus(envVarKey)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                                    >
+                                      <RefreshCw className="w-3 h-3" />
+                                      Check status
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                               <p className="text-[11px] text-slate-500">
-                                Only enter the <span className="font-mono">.env</span> variable name here — the secret key stays on your server and is never sent to the AI prompt.
+                                For security, secret keys stay strictly in your server&apos;s <span className="font-mono">.env</span> / <span className="font-medium">Settings → Secrets</span> — never enter raw API keys in the dashboard or AI prompt.
                               </p>
                             </div>
                           )}
@@ -1468,19 +1754,63 @@ export function AgentBuilderPanel({
                                   : 'bg-red-50 border-red-200 text-red-900'
                               }`}
                             >
-                              <div className="font-medium flex items-center gap-1.5">
-                                {testOutcome.ok ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                ) : (
-                                  <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                              <div className="font-medium flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5">
+                                  {testOutcome.ok ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  ) : (
+                                    <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                                  )}
+                                  <span>{testOutcome.message}</span>
+                                </span>
+                                {testOutcome.preview && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void copySnippet(`preview-${tool.id}`, testOutcome.preview!)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-black/10 bg-white/80 text-[11px] font-medium text-slate-700 hover:bg-white shrink-0"
+                                  >
+                                    {copiedKey === `preview-${tool.id}` ? (
+                                      <Check className="w-3 h-3" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    {copiedKey === `preview-${tool.id}` ? 'Copied' : 'Copy JSON'}
+                                  </button>
                                 )}
-                                <span>{testOutcome.message}</span>
                               </div>
                               {testOutcome.preview && (
                                 <pre className="p-2 rounded bg-white/80 border border-black/5 text-[11px] font-mono overflow-x-auto max-h-36">
                                   {testOutcome.preview}
                                 </pre>
                               )}
+                              {!testOutcome.ok &&
+                                envVarKey &&
+                                testOutcome.message.includes(envVarKey) && (
+                                  <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                                    <span className="font-mono bg-white/80 px-2 py-0.5 rounded border border-red-200">
+                                      {envVarKey}=&lt;your-new-random-key&gt;
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void copySnippet(
+                                          `err-env-${tool.id}`,
+                                          `${envVarKey}=YOUR_NEW_RANDOM_KEY`
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-200 bg-white text-red-900 hover:bg-red-100"
+                                    >
+                                      {copiedKey === `err-env-${tool.id}` ? (
+                                        <Check className="w-3 h-3" />
+                                      ) : (
+                                        <Copy className="w-3 h-3" />
+                                      )}
+                                      {copiedKey === `err-env-${tool.id}` ? 'Copied' : 'Copy line'}
+                                    </button>
+                                  </div>
+                                )}
                             </div>
                           )}
                         </div>

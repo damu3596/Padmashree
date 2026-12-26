@@ -32,6 +32,22 @@ export function clampWebhookTimeout(raw: unknown): number {
   return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, Math.round(num)));
 }
 
+export function checkToolEnvVarStatus(rawName: unknown): {
+  envVar: string;
+  valid: boolean;
+  configured: boolean;
+} {
+  const envVar = typeof rawName === 'string' ? rawName.trim().toUpperCase().slice(0, 64) : '';
+  if (!envVar || !ALLOWED_ENV_VAR_RE.test(envVar)) {
+    return { envVar, valid: false, configured: false };
+  }
+  return {
+    envVar,
+    valid: true,
+    configured: Boolean(process.env[envVar]?.trim()),
+  };
+}
+
 export function sanitizeToolWebhookConfig(raw: unknown): AgentToolWebhookConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
