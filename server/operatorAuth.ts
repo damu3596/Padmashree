@@ -6,6 +6,7 @@ import type { OperatorRole, WorkspaceViewId } from '../src/types/agent';
 export const ALL_WORKSPACE_VIEWS: WorkspaceViewId[] = [
   'operations',
   'leads',
+  'customers',
   'studio',
   'telecmi',
   'sip_trunk',
@@ -17,6 +18,7 @@ export const ALL_WORKSPACE_VIEWS: WorkspaceViewId[] = [
 export const DEFAULT_OPERATOR_VIEWS: WorkspaceViewId[] = [
   'operations',
   'leads',
+  'customers',
   'history',
 ];
 

@@ -25,6 +25,7 @@ import type {
   AgentTool,
   CallSessionRecord,
   CustomerLead,
+  LiveCallerCrmInfo,
   LiveModelId,
   TelecmiCallLog,
   TelecmiRegion,
@@ -34,7 +35,11 @@ import type {
   VoiceAgent,
   VoiceName,
 } from './src/types/agent';
-import { PRIYA_AGENT } from './src/lib/defaultAgents';
+import {
+  PADMASHREE_CUSTOMER_LOOKUP_URL,
+  PADMASHREE_QUOTATION_API_URL,
+  PRIYA_AGENT,
+} from './src/lib/defaultAgents';
 import {
   createCallAudioRecorder,
   deleteStoredCall,
@@ -455,6 +460,62 @@ function buildCompactCrmSnapshot(payload: Record<string, unknown>): string {
   }
 }
 
+const SENSITIVE_CRM_KEYS = new Set([
+  'key',
+  'api_key',
+  'apikey',
+  'secret',
+  'token',
+  'password',
+  'passcode',
+  'authorization',
+  'auth',
+  'private_key',
+  'access_token',
+]);
+
+function sanitizeCrmValue(value: unknown, depth = 0): unknown {
+  if (depth > 5) return null;
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    return value.length > 600 ? `${value.slice(0, 600)}…` : value;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 40).map((item) => sanitizeCrmValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_CRM_KEYS.has(k.toLowerCase())) continue;
+      out[k] = sanitizeCrmValue(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function sanitizeCrmObjectForClient(data: Record<string, unknown>): Record<string, unknown> {
+  return sanitizeCrmValue(data, 0) as Record<string, unknown>;
+}
+
+function buildLiveCallerCrmInfo(
+  mobile: string,
+  status: LiveCallerCrmInfo['status'],
+  data: Record<string, unknown> | null
+): LiveCallerCrmInfo {
+  const sanitized = data ? sanitizeCrmObjectForClient(data) : null;
+  return {
+    status,
+    mobile,
+    name: data ? extractCrmCustomerName(data) : null,
+    speech: data ? sanitizeCrmText(data.speech, 420) || null : null,
+    nextAction: data ? sanitizeCrmText(data.next_action, 80) || null : null,
+    raw: sanitized,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 async function resolveIncomingCallerContextAsync(
   agent: VoiceAgent,
   direction: 'inbound' | 'outbound',
@@ -465,6 +526,7 @@ async function resolveIncomingCallerContextAsync(
   systemPromptAddon: string;
   crmStatus: 'hit' | 'miss' | 'skip' | 'error';
   usedCrmSpeech: boolean;
+  crmInfo: LiveCallerCrmInfo | null;
 }> {
   const localCtx = resolveIncomingCallerContext(agent, direction, callerPhone);
   if (
@@ -472,7 +534,7 @@ async function resolveIncomingCallerContextAsync(
     agent.behavior?.greetCallerByName === false ||
     !callerPhone?.trim()
   ) {
-    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false };
+    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false, crmInfo: null };
   }
 
   const digits = sanitizePhoneDigits(callerPhone);
@@ -481,12 +543,12 @@ async function resolveIncomingCallerContextAsync(
     (t) => t.enabled && t.name === 'customer_lookup' && t.webhook?.url
   );
   if (!mobile10 || !crmTool?.webhook?.url) {
-    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false };
+    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false, crmInfo: null };
   }
 
   const envVar = crmTool.webhook.authEnvVar?.trim().toUpperCase();
   if (envVar && !process.env[envVar]?.trim()) {
-    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false };
+    return { ...localCtx, crmStatus: 'skip', usedCrmSpeech: false, crmInfo: null };
   }
 
   const crmResult = await executeExternalToolWebhook(
@@ -498,12 +560,22 @@ async function resolveIncomingCallerContextAsync(
   );
 
   if (!crmResult.ok || !crmResult.data || typeof crmResult.data !== 'object' || Array.isArray(crmResult.data)) {
-    return { ...localCtx, crmStatus: 'error', usedCrmSpeech: false };
+    return {
+      ...localCtx,
+      crmStatus: 'error',
+      usedCrmSpeech: false,
+      crmInfo: buildLiveCallerCrmInfo(mobile10, 'error', null),
+    };
   }
 
   const data = crmResult.data as Record<string, unknown>;
   if (data.error || data.available === false) {
-    return { ...localCtx, crmStatus: 'miss', usedCrmSpeech: false };
+    return {
+      ...localCtx,
+      crmStatus: 'miss',
+      usedCrmSpeech: false,
+      crmInfo: buildLiveCallerCrmInfo(mobile10, 'miss', data),
+    };
   }
 
   const crmName = extractCrmCustomerName(data);
@@ -512,7 +584,12 @@ async function resolveIncomingCallerContextAsync(
   const snapshot = buildCompactCrmSnapshot(data);
 
   if (!crmName && !crmSpeech && !snapshot) {
-    return { ...localCtx, crmStatus: 'miss', usedCrmSpeech: false };
+    return {
+      ...localCtx,
+      crmStatus: 'miss',
+      usedCrmSpeech: false,
+      crmInfo: buildLiveCallerCrmInfo(mobile10, 'miss', data),
+    };
   }
 
   const tamilOnly = isTamilOnlyAgent(agent);
@@ -558,14 +635,16 @@ async function resolveIncomingCallerContextAsync(
     );
   }
 
+  const crmStatus: LiveCallerCrmInfo['status'] = effectiveName || crmSpeech || snapshot ? 'hit' : 'miss';
   return {
     matchedName: effectiveName,
     greeting,
     systemPromptAddon: localCtx.systemPromptAddon
       ? `${addonParts.join('\n')}\n\n${localCtx.systemPromptAddon}`
       : addonParts.join('\n'),
-    crmStatus: effectiveName || crmSpeech ? 'hit' : 'miss',
+    crmStatus,
     usedCrmSpeech,
+    crmInfo: buildLiveCallerCrmInfo(mobile10, crmStatus, data),
   };
 }
 
@@ -674,6 +753,7 @@ interface ToolExecutionContext {
   agentTools?: AgentTool[];
   googleAccessToken?: string | null;
   onRequestTransfer?: (info: { department?: string; reason?: string }) => boolean;
+  onCrmLookup?: (crmInfo: LiveCallerCrmInfo) => void;
 }
 
 async function executeAgentTool(
@@ -1394,6 +1474,13 @@ async function executeAgentTool(
           apiResult.data && typeof apiResult.data === 'object' && !Array.isArray(apiResult.data)
             ? (apiResult.data as Record<string, unknown>)
             : null;
+        if (name === 'customer_lookup' && objData) {
+          const lookedUpDigits = sanitizePhoneDigits(String(sanitizedArgs.mobile ?? ctx.callerPhone ?? ''));
+          const lookedUpMobile = lookedUpDigits.length >= 10 ? lookedUpDigits.slice(-10) : lookedUpDigits;
+          const crmStatus: LiveCallerCrmInfo['status'] =
+            objData.error || objData.available === false ? 'miss' : 'hit';
+          ctx.onCrmLookup?.(buildLiveCallerCrmInfo(lookedUpMobile, crmStatus, objData));
+        }
         const crmUnavailable = objData?.available === false || objData?.next_action === 'TRANSFER_TO_STAFF';
         const crmHasError = Boolean(objData?.error);
         const alertedLiveOnCrm = crmUnavailable
@@ -2803,6 +2890,133 @@ async function startServer() {
       ),
       sipBridgeTokenSet: Boolean(process.env.SIP_BRIDGE_TOKEN?.trim()),
       httpsDetected: forwardedProto === 'https' || req.secure,
+    });
+  });
+
+  // Padmashree live customer & quotation lookup APIs (server-side secret, auth + RBAC gated)
+  const requireCustomerLookupAccess = (req: express.Request, res: express.Response): boolean => {
+    const check = requireOperatorSession(req, res);
+    if (!check) return false;
+    const session = check.session;
+    if (session && session.role !== 'admin') {
+      const views = session.allowedViews ?? [];
+      if (!views.includes('customers') && !views.includes('operations')) {
+        res.status(403).json({
+          error: 'Your account does not have access to customer lookup.',
+        });
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const resolvePadmashreeWebhook = (toolName: 'customer_lookup' | 'quotation') => {
+    const fallbackUrl =
+      toolName === 'customer_lookup'
+        ? PADMASHREE_CUSTOMER_LOOKUP_URL
+        : PADMASHREE_QUOTATION_API_URL;
+    const candidates = [boundTelecmiAgent, PRIYA_AGENT];
+    for (const ag of candidates) {
+      const match = (ag.tools ?? []).find(
+        (t) => t.name === toolName && t.webhook?.url
+      );
+      if (match?.webhook) {
+        return {
+          ...match.webhook,
+          timeoutMs: Math.min(Math.max(match.webhook.timeoutMs ?? 6000, 1500), 8000),
+        };
+      }
+    }
+    return {
+      url: fallbackUrl,
+      method: 'POST' as const,
+      bodyFormat: 'json' as const,
+      authBodyField: 'key',
+      authEnvVar: 'EXT_API_PADMASHREE_CRM_KEY',
+      timeoutMs: 6000,
+    };
+  };
+
+  app.post('/api/padmashree/customer-lookup', async (req, res) => {
+    if (!requireCustomerLookupAccess(req, res)) return;
+    const rawMobile = String((req.body as Record<string, unknown> | undefined)?.mobile ?? '');
+    const digits = sanitizePhoneDigits(rawMobile);
+    const mobile10 = digits.length >= 10 ? digits.slice(-10) : '';
+    if (mobile10.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+
+    const webhook = resolvePadmashreeWebhook('customer_lookup');
+    const envVar = webhook.authEnvVar?.trim().toUpperCase();
+    if (envVar && !process.env[envVar]?.trim()) {
+      return res.status(503).json({
+        error: `Server CRM key (${envVar}) is not configured in .env yet.`,
+        configured: false,
+      });
+    }
+
+    const result = await executeExternalToolWebhook(webhook, { mobile: mobile10 });
+    if (!result.ok) {
+      return res.status(result.statusCode && result.statusCode >= 400 ? result.statusCode : 502).json({
+        error: result.error || 'Could not reach the Padmashree customer lookup API.',
+        statusCode: result.statusCode,
+        latencyMs: result.latencyMs,
+      });
+    }
+
+    const objData =
+      result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+        ? (result.data as Record<string, unknown>)
+        : null;
+    if (!objData) {
+      return res.json({
+        crmInfo: buildLiveCallerCrmInfo(mobile10, 'miss', null),
+        latencyMs: result.latencyMs,
+      });
+    }
+
+    const isMiss = Boolean(objData.error) || objData.available === false;
+    const crmInfo = buildLiveCallerCrmInfo(mobile10, isMiss ? 'miss' : 'hit', objData);
+    return res.json({
+      crmInfo,
+      latencyMs: result.latencyMs,
+    });
+  });
+
+  app.post('/api/padmashree/quotations', async (req, res) => {
+    if (!requireCustomerLookupAccess(req, res)) return;
+    const rawMobile = String((req.body as Record<string, unknown> | undefined)?.mobile ?? '');
+    const digits = sanitizePhoneDigits(rawMobile);
+    const mobile10 = digits.length >= 10 ? digits.slice(-10) : '';
+    if (mobile10.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+
+    const webhook = resolvePadmashreeWebhook('quotation');
+    const envVar = webhook.authEnvVar?.trim().toUpperCase();
+    if (envVar && !process.env[envVar]?.trim()) {
+      return res.status(503).json({
+        error: `Server CRM key (${envVar}) is not configured in .env yet.`,
+        configured: false,
+      });
+    }
+
+    const result = await executeExternalToolWebhook(webhook, {
+      action: 'list',
+      mobile: mobile10,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode && result.statusCode >= 400 ? result.statusCode : 502).json({
+        error: result.error || 'Could not reach the Padmashree quotation API.',
+        statusCode: result.statusCode,
+        latencyMs: result.latencyMs,
+      });
+    }
+
+    return res.json({
+      mobile: mobile10,
+      data: sanitizeCrmValue(result.data ?? null, 0),
+      latencyMs: result.latencyMs,
     });
   });
 
@@ -5010,6 +5224,12 @@ async function startServer() {
                         agentName: webCallAgent?.name ?? 'Priya',
                         agentTools: webCallAgent?.tools,
                         googleAccessToken: webGoogleAccessToken,
+                        onCrmLookup: (crmInfo) => {
+                          liveOps.updateCall(webCallId, {
+                            crmInfo,
+                            ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                          });
+                        },
                       });
 
                       webTranscript.push({
@@ -5441,6 +5661,7 @@ async function startServer() {
       );
       liveOps.updateCall(callLog.id, {
         callerName: telecmiCallerCtx.matchedName,
+        crmInfo: telecmiCallerCtx.crmInfo,
       });
       liveTakeover.registerCall({
         callId: callLog.id,
@@ -5588,6 +5809,12 @@ async function startServer() {
                     agentTools: agent.tools,
                     onRequestTransfer: (info) =>
                       liveTakeover.requestTransfer(callLog.id, info),
+                    onCrmLookup: (crmInfo) => {
+                      liveOps.updateCall(callLog.id, {
+                        crmInfo,
+                        ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                      });
+                    },
                   });
 
                   callLog.transcript.push({
@@ -6063,6 +6290,7 @@ async function startServer() {
       );
       liveOps.updateCall(callLog.id, {
         callerName: sipCallerCtx.matchedName,
+        crmInfo: sipCallerCtx.crmInfo,
       });
       liveTakeover.registerCall({
         callId: callLog.id,
@@ -6214,6 +6442,12 @@ async function startServer() {
                     agentTools: agent.tools,
                     onRequestTransfer: (info) =>
                       liveTakeover.requestTransfer(callLog.id, info),
+                    onCrmLookup: (crmInfo) => {
+                      liveOps.updateCall(callLog.id, {
+                        crmInfo,
+                        ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                      });
+                    },
                   });
 
                   callLog.transcript.push({

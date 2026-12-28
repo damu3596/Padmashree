@@ -15,6 +15,7 @@ import {
   PhoneOutgoing,
   RefreshCw,
   ShieldCheck,
+  UserSearch,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ import {
 import {
   ActiveCallSnapshot,
   CallSessionRecord,
+  LiveCallerCrmInfo,
   OperationsSnapshot,
   OperatorAuthStatus,
   OperatorSessionInfo,
@@ -40,6 +42,10 @@ import {
   VoiceAgent,
 } from '../types/agent';
 import { AgentAvatar } from './AgentAvatar';
+import {
+  CustomerCrmDetails,
+  extractBalanceSummary,
+} from './CustomerCrmDetails';
 import { OperatorSettingsModal } from './OperatorSettingsModal';
 import {
   OperatorSoftphoneDock,
@@ -156,7 +162,132 @@ export function LiveOperationsView({
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const [silencedTransferIds, setSilencedTransferIds] = useState<string[]>([]);
+  const [expandedCrmIds, setExpandedCrmIds] = useState<Record<string, boolean>>({});
+  const [fetchedCrmByCall, setFetchedCrmByCall] = useState<
+    Record<
+      string,
+      {
+        crmInfo: LiveCallerCrmInfo | null;
+        quotes: unknown;
+        loading: boolean;
+        error: string | null;
+      }
+    >
+  >({});
   const baseTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : 'Cadence');
+
+  const fetchLiveCallCrm = useCallback(
+    async (call: ActiveCallSnapshot) => {
+      const rawPhone = call.direction === 'outbound' ? call.to : call.from;
+      const digits = (rawPhone || '').replace(/\D/g, '');
+      const mobile = digits.length >= 10 ? digits.slice(-10) : '';
+      if (!mobile) {
+        setFetchedCrmByCall((prev) => ({
+          ...prev,
+          [call.id]: {
+            crmInfo: call.crmInfo ?? null,
+            quotes: prev[call.id]?.quotes ?? null,
+            loading: false,
+            error: 'No 10-digit mobile number available for this call.',
+          },
+        }));
+        return;
+      }
+
+      setFetchedCrmByCall((prev) => ({
+        ...prev,
+        [call.id]: {
+          crmInfo: prev[call.id]?.crmInfo ?? call.crmInfo ?? null,
+          quotes: prev[call.id]?.quotes ?? null,
+          loading: true,
+          error: null,
+        },
+      }));
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+
+      try {
+        const [crmRes, quoteRes] = await Promise.all([
+          fetch('/api/padmashree/customer-lookup', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ mobile }),
+          }),
+          fetch('/api/padmashree/quotations', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ mobile }),
+          }).catch(() => null),
+        ]);
+
+        if (crmRes.status === 401) {
+          setSettingsTab('access');
+          setFetchedCrmByCall((prev) => ({
+            ...prev,
+            [call.id]: {
+              crmInfo: prev[call.id]?.crmInfo ?? call.crmInfo ?? null,
+              quotes: prev[call.id]?.quotes ?? null,
+              loading: false,
+              error: 'Sign in required to load customer details.',
+            },
+          }));
+          return;
+        }
+
+        const crmPayload = (await crmRes.json().catch(() => null)) as {
+          crmInfo?: LiveCallerCrmInfo | null;
+          error?: string;
+        } | null;
+
+        let quotesPayload: unknown = null;
+        if (quoteRes && quoteRes.ok) {
+          const qp = (await quoteRes.json().catch(() => null)) as {
+            data?: unknown;
+          } | null;
+          quotesPayload = qp?.data ?? qp;
+        }
+
+        if (!crmRes.ok) {
+          setFetchedCrmByCall((prev) => ({
+            ...prev,
+            [call.id]: {
+              crmInfo: prev[call.id]?.crmInfo ?? call.crmInfo ?? null,
+              quotes: quotesPayload ?? prev[call.id]?.quotes ?? null,
+              loading: false,
+              error: crmPayload?.error || 'Could not load customer details.',
+            },
+          }));
+          return;
+        }
+
+        setFetchedCrmByCall((prev) => ({
+          ...prev,
+          [call.id]: {
+            crmInfo: crmPayload?.crmInfo ?? call.crmInfo ?? null,
+            quotes: quotesPayload,
+            loading: false,
+            error: null,
+          },
+        }));
+      } catch {
+        setFetchedCrmByCall((prev) => ({
+          ...prev,
+          [call.id]: {
+            crmInfo: prev[call.id]?.crmInfo ?? call.crmInfo ?? null,
+            quotes: prev[call.id]?.quotes ?? null,
+            loading: false,
+            error: 'Network error while fetching Padmashree CRM.',
+          },
+        }));
+      }
+    },
+    [authToken]
+  );
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -776,25 +907,40 @@ export function LiveOperationsView({
         </div>
 
         {/* Active Browser Softphone / Silent Listen-In Console */}
-        {softphoneSession && (
-          <OperatorSoftphoneDock
-            callId={softphoneSession.call.id}
-            initialMode={softphoneSession.mode}
-            operatorName={effectiveOperatorName}
-            authToken={authToken}
-            initialCallerPhone={
-              softphoneSession.call.direction === 'outbound'
-                ? softphoneSession.call.to
-                : softphoneSession.call.from
-            }
-            initialCallerName={softphoneSession.call.callerName}
-            initialAgentName={softphoneSession.call.agentName}
-            initialReason={softphoneSession.call.transferReason}
-            initialDepartment={softphoneSession.call.transferDepartment}
-            onRequireAuth={() => setSettingsTab('access')}
-            onClose={() => setSoftphoneSession(null)}
-          />
-        )}
+        {softphoneSession && (() => {
+          const liveMatch = snapshot?.activeCalls.find(
+            (c) => c.id === softphoneSession.call.id
+          );
+          const effectiveSoftphoneCrm =
+            liveMatch?.crmInfo ??
+            fetchedCrmByCall[softphoneSession.call.id]?.crmInfo ??
+            softphoneSession.call.crmInfo ??
+            null;
+          return (
+            <OperatorSoftphoneDock
+              callId={softphoneSession.call.id}
+              initialMode={softphoneSession.mode}
+              operatorName={effectiveOperatorName}
+              authToken={authToken}
+              initialCallerPhone={
+                softphoneSession.call.direction === 'outbound'
+                  ? softphoneSession.call.to
+                  : softphoneSession.call.from
+              }
+              initialCallerName={
+                effectiveSoftphoneCrm?.name ||
+                liveMatch?.callerName ||
+                softphoneSession.call.callerName
+              }
+              initialAgentName={softphoneSession.call.agentName}
+              initialReason={softphoneSession.call.transferReason}
+              initialDepartment={softphoneSession.call.transferDepartment}
+              liveCrmInfo={effectiveSoftphoneCrm}
+              onRequireAuth={() => setSettingsTab('access')}
+              onClose={() => setSoftphoneSession(null)}
+            />
+          );
+        })()}
 
         {/* Web Dialpad Modal */}
         {dialpadOpen && (
@@ -1436,8 +1582,20 @@ export function LiveOperationsView({
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200">
-                  {activeCallMetrics.map(({ call, durationSeconds, cost }) => (
-                    <div key={call.id} className="px-6 py-4 space-y-2">
+                  {activeCallMetrics.map(({ call, durationSeconds, cost }) => {
+                    const fetchedCrm = fetchedCrmByCall[call.id];
+                    const effectiveCrm = call.crmInfo ?? fetchedCrm?.crmInfo ?? null;
+                    const bal = extractBalanceSummary(effectiveCrm);
+                    const rawPhone = call.direction === 'outbound' ? call.to : call.from;
+                    const hasPhoneDigits = (rawPhone || '').replace(/\D/g, '').length >= 10;
+                    const showCrmToggle = hasPhoneDigits || Boolean(effectiveCrm);
+                    const isCrmExpanded =
+                      expandedCrmIds[call.id] === true ||
+                      (expandedCrmIds[call.id] === undefined &&
+                        call.crmInfo?.status === 'hit');
+
+                    return (
+                    <div key={call.id} className="px-6 py-4 space-y-2.5">
                       <div className="flex items-start justify-between gap-4">
                         <div className="flex items-start gap-2.5 min-w-0">
                           {call.channel === 'telecmi' ? (
@@ -1460,6 +1618,14 @@ export function LiveOperationsView({
                                     : call.from
                                   : 'Web Call'}
                               </span>
+                              {(effectiveCrm?.name || call.callerName) && (
+                                <>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="text-xs font-medium text-slate-800 truncate">
+                                    {effectiveCrm?.name || call.callerName}
+                                  </span>
+                                </>
+                              )}
                             </div>
                             <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
                               <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] shrink-0" />
@@ -1491,42 +1657,103 @@ export function LiveOperationsView({
                         </div>
                       </div>
 
+                      {effectiveCrm?.status === 'hit' && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md px-3 py-1.5">
+                          <span className="font-medium text-slate-700">
+                            Padmashree CRM
+                          </span>
+                          {bal.balanceText && (
+                            <span
+                              className={`font-mono tabular-nums font-medium ${
+                                bal.balanceDue ? 'text-amber-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              Balance: {bal.balanceText}
+                            </span>
+                          )}
+                          {bal.ordersCount > 0 && (
+                            <span className="font-mono tabular-nums text-slate-600">
+                              Orders: {bal.ordersCount}
+                            </span>
+                          )}
+                          {bal.latestOrderStatus && (
+                            <span className="text-slate-600">
+                              Status: <strong className="font-medium text-slate-800">{bal.latestOrderStatus}</strong>
+                            </span>
+                          )}
+                          {effectiveCrm.nextAction && (
+                            <span className="text-[#2563EB] truncate max-w-xs">
+                              Next: {effectiveCrm.nextAction}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {call.lastUtterance && (
                         <p className="text-xs text-slate-600 bg-[#F8F9FA] border border-slate-200 rounded-md px-3 py-2 truncate">
                           &ldquo;{call.lastUtterance}&rdquo;
                         </p>
                       )}
 
-                      {call.canTakeOver && (
-                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-medium text-slate-500 flex flex-wrap items-center gap-2">
-                            {call.controlMode === 'human' ? (
-                              <span className="text-[#2563EB]">
-                                Live with human operator: {call.operatorName || 'Staff'}
-                              </span>
-                            ) : call.controlMode === 'transfer_requested' ? (
-                              <span className="text-amber-700">
-                                Transfer requested ({call.transferDepartment || 'Sales / Support'})
-                              </span>
-                            ) : (
-                              <span>Handled by AI ({call.agentName})</span>
-                            )}
-                            {typeof call.monitorCount === 'number' && call.monitorCount > 0 && (
-                              <span className="inline-flex items-center gap-1 text-slate-600">
-                                <Ear className="w-3 h-3" />
-                                {call.monitorCount} listening
-                              </span>
-                            )}
-                            {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
-                              <span className="inline-flex items-center gap-1 text-amber-700">
-                                <PhoneForwarded className="w-3 h-3" />
-                                Fallback alerted
-                              </span>
-                            )}
-                          </span>
+                      <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-slate-500 flex flex-wrap items-center gap-2">
+                          {call.canTakeOver ? (
+                            <>
+                              {call.controlMode === 'human' ? (
+                                <span className="text-[#2563EB]">
+                                  Live with human operator: {call.operatorName || 'Staff'}
+                                </span>
+                              ) : call.controlMode === 'transfer_requested' ? (
+                                <span className="text-amber-700">
+                                  Transfer requested ({call.transferDepartment || 'Sales / Support'})
+                                </span>
+                              ) : (
+                                <span>Handled by AI ({call.agentName})</span>
+                              )}
+                              {typeof call.monitorCount === 'number' && call.monitorCount > 0 && (
+                                <span className="inline-flex items-center gap-1 text-slate-600">
+                                  <Ear className="w-3 h-3" />
+                                  {call.monitorCount} listening
+                                </span>
+                              )}
+                              {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
+                                <span className="inline-flex items-center gap-1 text-amber-700">
+                                  <PhoneForwarded className="w-3 h-3" />
+                                  Fallback alerted
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span>Handled by AI ({call.agentName})</span>
+                          )}
+                        </span>
 
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {confirmHangupId === call.id ? (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {showCrmToggle && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextOpen = !isCrmExpanded;
+                                setExpandedCrmIds((prev) => ({
+                                  ...prev,
+                                  [call.id]: nextOpen,
+                                }));
+                                if (nextOpen && !fetchedCrm?.loading && !fetchedCrm?.crmInfo && !call.crmInfo) {
+                                  void fetchLiveCallCrm(call);
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                                isCrmExpanded
+                                  ? 'border-blue-200 bg-blue-50 text-[#2563EB]'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <UserSearch className="w-3 h-3" />
+                              {isCrmExpanded ? 'Hide Customer' : 'Customer Info'}
+                            </button>
+                          )}
+                          {call.canTakeOver && (
+                            confirmHangupId === call.id ? (
                               <>
                                 <button
                                   type="button"
@@ -1593,12 +1820,42 @@ export function LiveOperationsView({
                                   </button>
                                 )}
                               </>
-                            )}
-                          </div>
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      {isCrmExpanded && (
+                        <div className="pt-2 border-t border-slate-100">
+                          {fetchedCrm?.error && !effectiveCrm ? (
+                            <div className="flex items-center justify-between gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+                              <span>{fetchedCrm.error}</span>
+                              {hasPhoneDigits && (
+                                <button
+                                  type="button"
+                                  onClick={() => void fetchLiveCallCrm(call)}
+                                  className="text-[11px] font-medium underline shrink-0"
+                                >
+                                  Retry
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <CustomerCrmDetails
+                              crmInfo={effectiveCrm}
+                              quotationsData={fetchedCrm?.quotes}
+                              compact
+                              loading={Boolean(fetchedCrm?.loading)}
+                              onRefresh={
+                                hasPhoneDigits ? () => void fetchLiveCallCrm(call) : undefined
+                              }
+                            />
+                          )}
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>

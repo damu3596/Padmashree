@@ -224,6 +224,17 @@ export interface ActiveCallSnapshot {
   monitorCount?: number;
   fallbackStatus?: 'idle' | 'scheduled' | 'triggered';
   fallbackTargetPhone?: string | null;
+  crmInfo?: LiveCallerCrmInfo | null;
+}
+
+export interface LiveCallerCrmInfo {
+  status: 'hit' | 'miss' | 'skip' | 'error';
+  mobile: string;
+  name: string | null;
+  speech: string | null;
+  nextAction: string | null;
+  raw: Record<string, unknown> | null;
+  fetchedAt: string;
 }
 
 export type OperatorRole = 'admin' | 'operator';
@@ -231,6 +242,7 @@ export type OperatorRole = 'admin' | 'operator';
 export type WorkspaceViewId =
   | 'operations'
   | 'leads'
+  | 'customers'
   | 'studio'
   | 'telecmi'
   | 'sip_trunk'

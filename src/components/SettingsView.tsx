@@ -39,6 +39,7 @@ interface SettingsViewProps {
 const VIEW_PERMISSIONS: { id: WorkspaceViewId; label: string; desc: string }[] = [
   { id: 'operations', label: 'Live Operations', desc: 'Softphone, Listen-In & Dialpad' },
   { id: 'leads', label: 'Leads & Enquiries', desc: 'CRM leads & follow-ups' },
+  { id: 'customers', label: 'Customers', desc: 'Padmashree live customer search' },
   { id: 'studio', label: 'Agent Studio', desc: 'Edit prompts, tools & test voice' },
   { id: 'telecmi', label: 'TeleCMI Phone', desc: 'Cloud phone number setup' },
   { id: 'sip_trunk', label: 'SIP Trunk', desc: 'Asterisk / SBC trunk settings' },
@@ -47,7 +48,7 @@ const VIEW_PERMISSIONS: { id: WorkspaceViewId; label: string; desc: string }[] =
   { id: 'settings', label: 'Settings', desc: 'Users, permissions & fallback' },
 ];
 
-const DEFAULT_OPERATOR_VIEWS: WorkspaceViewId[] = ['operations', 'leads', 'history'];
+const DEFAULT_OPERATOR_VIEWS: WorkspaceViewId[] = ['operations', 'leads', 'customers', 'history'];
 const ALL_VIEWS: WorkspaceViewId[] = VIEW_PERMISSIONS.map((v) => v.id);
 
 function toggleViewInList(list: WorkspaceViewId[], id: WorkspaceViewId): WorkspaceViewId[] {

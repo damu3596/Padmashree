@@ -7,10 +7,16 @@ import {
   Mic,
   MicOff,
   PhoneOff,
+  UserSearch,
   Volume2,
   X,
 } from 'lucide-react';
-import type { CallControlMode, TranscriptEntry } from '../types/agent';
+import type {
+  CallControlMode,
+  LiveCallerCrmInfo,
+  TranscriptEntry,
+} from '../types/agent';
+import { CustomerCrmDetails } from './CustomerCrmDetails';
 
 export type SoftphoneSessionMode = 'monitor' | 'takeover';
 
@@ -24,6 +30,7 @@ interface OperatorSoftphoneDockProps {
   initialAgentName: string;
   initialReason?: string | null;
   initialDepartment?: string | null;
+  liveCrmInfo?: LiveCallerCrmInfo | null;
   onRequireAuth?: () => void;
   onClose: () => void;
 }
@@ -89,6 +96,7 @@ export function OperatorSoftphoneDock({
   initialAgentName,
   initialReason,
   initialDepartment,
+  liveCrmInfo,
   onRequireAuth,
   onClose,
 }: OperatorSoftphoneDockProps) {
@@ -116,6 +124,80 @@ export function OperatorSoftphoneDock({
   const [department, setDepartment] = useState<string | null>(initialDepartment ?? null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [confirmHangup, setConfirmHangup] = useState(false);
+  const [rightPane, setRightPane] = useState<'customer' | 'transcript'>(() =>
+    liveCrmInfo || (initialCallerPhone || '').replace(/\D/g, '').length >= 10
+      ? 'customer'
+      : 'transcript'
+  );
+  const [fetchedCrm, setFetchedCrm] = useState<LiveCallerCrmInfo | null>(null);
+  const [quotationsData, setQuotationsData] = useState<unknown>(null);
+  const [crmLoading, setCrmLoading] = useState(false);
+  const [crmError, setCrmError] = useState<string | null>(null);
+
+  const effectiveCrm = liveCrmInfo ?? fetchedCrm ?? null;
+  const mobile10 = (() => {
+    const d = (callerPhone || effectiveCrm?.mobile || '').replace(/\D/g, '');
+    return d.length >= 10 ? d.slice(-10) : '';
+  })();
+
+  const fetchCustomerCrm = useCallback(async () => {
+    if (!mobile10) return;
+    setCrmLoading(true);
+    setCrmError(null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    try {
+      const [crmRes, quoteRes] = await Promise.all([
+        fetch('/api/padmashree/customer-lookup', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ mobile: mobile10 }),
+        }),
+        fetch('/api/padmashree/quotations', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ mobile: mobile10 }),
+        }).catch(() => null),
+      ]);
+      if (crmRes.status === 401) {
+        onRequireAuth?.();
+        setCrmError('Sign in required to load customer details.');
+        return;
+      }
+      const crmPayload = (await crmRes.json().catch(() => null)) as {
+        crmInfo?: LiveCallerCrmInfo | null;
+        error?: string;
+      } | null;
+      if (quoteRes && quoteRes.ok) {
+        const qp = (await quoteRes.json().catch(() => null)) as { data?: unknown } | null;
+        setQuotationsData(qp?.data ?? qp);
+      }
+      if (!crmRes.ok) {
+        setCrmError(crmPayload?.error || 'Could not load customer details.');
+        return;
+      }
+      if (crmPayload?.crmInfo) {
+        setFetchedCrm(crmPayload.crmInfo);
+        if (crmPayload.crmInfo.name) setCallerName(crmPayload.crmInfo.name);
+      }
+    } catch {
+      setCrmError('Network error while loading customer details.');
+    } finally {
+      setCrmLoading(false);
+    }
+  }, [authToken, mobile10, onRequireAuth]);
+
+  useEffect(() => {
+    if (liveCrmInfo?.name) {
+      setCallerName(liveCrmInfo.name);
+    }
+  }, [liveCrmInfo?.name]);
+
+  useEffect(() => {
+    if (rightPane === 'customer' && mobile10 && !effectiveCrm && !crmLoading && !crmError) {
+      void fetchCustomerCrm();
+    }
+  }, [rightPane, mobile10, effectiveCrm, crmLoading, crmError, fetchCustomerCrm]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -762,49 +844,102 @@ export function OperatorSoftphoneDock({
           )}
         </div>
 
-        {/* Right: Live transcript handoff */}
+        {/* Right: Customer CRM Dashboard & Live Transcript switcher */}
         <div className="lg:col-span-7 flex flex-col border border-slate-200 rounded-md overflow-hidden bg-[#F8F9FA]">
-          <div className="px-3.5 py-2 border-b border-slate-200 bg-white flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-700">
-              Conversation Context &amp; Live Log
-            </span>
+          <div className="px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1 p-0.5 rounded-md bg-slate-100 border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setRightPane('customer')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                  rightPane === 'customer'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <UserSearch className="w-3 h-3 text-[#2563EB]" />
+                Customer Info
+                {effectiveCrm?.status === 'hit' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRightPane('transcript')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                  rightPane === 'transcript'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Live Transcript ({transcript.length})
+              </button>
+            </div>
             <span className="text-[11px] font-mono text-slate-400">
-              {transcript.length} events
+              {rightPane === 'customer' ? mobile10 || 'No phone' : `${transcript.length} events`}
             </span>
           </div>
-          <div className="p-3 space-y-2 max-h-52 overflow-y-auto text-xs">
-            {transcript.length === 0 ? (
-              <p className="text-slate-400 text-center py-6">
-                No transcript captured yet for this call.
-              </p>
-            ) : (
-              transcript.map((item) => (
-                <div
-                  key={item.id}
-                  className={`rounded px-2.5 py-1.5 ${
-                    item.role === 'user'
-                      ? 'bg-white border border-slate-200 text-slate-900'
-                      : item.role === 'agent'
-                      ? 'bg-blue-50 border border-blue-100 text-slate-900'
-                      : 'bg-slate-100 text-slate-600 italic'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-0.5">
-                    <span>
-                      {item.role === 'user'
-                        ? callerName || 'Caller'
-                        : item.role === 'agent'
-                        ? agentName
-                        : 'System'}
-                    </span>
-                    <span className="font-mono font-normal">{item.timestamp}</span>
-                  </div>
-                  <p className="leading-relaxed whitespace-pre-wrap">{item.text}</p>
+
+          {rightPane === 'customer' ? (
+            <div className="p-3 max-h-72 overflow-y-auto space-y-2">
+              {crmError && !effectiveCrm ? (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex items-center justify-between gap-2">
+                  <span>{crmError}</span>
+                  {mobile10 && (
+                    <button
+                      type="button"
+                      onClick={() => void fetchCustomerCrm()}
+                      className="text-[11px] font-medium underline shrink-0"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
-              ))
-            )}
-            <div ref={transcriptEndRef} />
-          </div>
+              ) : (
+                <CustomerCrmDetails
+                  crmInfo={effectiveCrm}
+                  quotationsData={quotationsData}
+                  compact
+                  loading={crmLoading}
+                  onRefresh={mobile10 ? () => void fetchCustomerCrm() : undefined}
+                />
+              )}
+            </div>
+          ) : (
+            <div className="p-3 space-y-2 max-h-72 overflow-y-auto text-xs">
+              {transcript.length === 0 ? (
+                <p className="text-slate-400 text-center py-6">
+                  No transcript captured yet for this call.
+                </p>
+              ) : (
+                transcript.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`rounded px-2.5 py-1.5 ${
+                      item.role === 'user'
+                        ? 'bg-white border border-slate-200 text-slate-900'
+                        : item.role === 'agent'
+                        ? 'bg-blue-50 border border-blue-100 text-slate-900'
+                        : 'bg-slate-100 text-slate-600 italic'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-0.5">
+                      <span>
+                        {item.role === 'user'
+                          ? callerName || 'Caller'
+                          : item.role === 'agent'
+                          ? agentName
+                          : 'System'}
+                      </span>
+                      <span className="font-mono font-normal">{item.timestamp}</span>
+                    </div>
+                    <p className="leading-relaxed whitespace-pre-wrap">{item.text}</p>
+                  </div>
+                ))
+              )}
+              <div ref={transcriptEndRef} />
+            </div>
+          )}
         </div>
       </div>
     </section>

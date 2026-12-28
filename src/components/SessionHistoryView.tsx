@@ -20,6 +20,7 @@ import {
   formatUsd,
 } from '../lib/pricing';
 import { CallRetentionInfo, CallSessionRecord, PricingConfig } from '../types/agent';
+import { StructuredRecordView } from './CustomerCrmDetails';
 
 const PAGE_SIZE = 50;
 
@@ -849,9 +850,17 @@ export function SessionHistoryView({
                                   {entry.timestamp}
                                 </span>
                               </div>
-                              <pre className="text-[11px] font-mono text-slate-600 overflow-x-auto">
-                                {JSON.stringify(entry.toolArgs ?? {}, null, 2)}
-                              </pre>
+                              {entry.toolArgs && Object.keys(entry.toolArgs).length > 0 && (
+                                <StructuredRecordView data={entry.toolArgs} compact />
+                              )}
+                              {entry.toolResult && Object.keys(entry.toolResult).length > 0 && (
+                                <div className="pt-1.5 border-t border-slate-200/80">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1">
+                                    Result
+                                  </div>
+                                  <StructuredRecordView data={entry.toolResult} compact />
+                                </div>
+                              )}
                             </div>
                           ) : (
                             <div key={entry.id} className="space-y-1">

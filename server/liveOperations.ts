@@ -155,6 +155,7 @@ export class LiveOperationsTracker {
         | 'monitorCount'
         | 'fallbackStatus'
         | 'fallbackTargetPhone'
+        | 'crmInfo'
       >
     >
   ): void {
@@ -199,6 +200,10 @@ export class LiveOperationsTracker {
     }
     if (patch.fallbackTargetPhone !== undefined) {
       existing.fallbackTargetPhone = patch.fallbackTargetPhone;
+    }
+    if (patch.crmInfo !== undefined) {
+      existing.crmInfo = patch.crmInfo;
+      immediate = true;
     }
 
     this.scheduleBroadcast(immediate);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Menu, Phone, PhoneOff } from 'lucide-react';
 import { AgentBuilderPanel } from './components/AgentBuilderPanel';
+import { CustomersSearchView } from './components/CustomersSearchView';
 import { SipTrunkPanel } from './components/SipTrunkPanel';
 import { LeadsEnquiriesView } from './components/LeadsEnquiriesView';
 import { LiveOperationsView } from './components/LiveOperationsView';
@@ -930,6 +931,15 @@ export default function App() {
             onChangePricing={setPricing}
             onOpenStudio={() => setActiveView('studio')}
             onOpenRecording={handleOpenRecording}
+          />
+        ) : activeView === 'customers' ? (
+          <CustomersSearchView
+            authToken={authToken}
+            onRequireAuth={() => {
+              setAuthToken(null);
+              setOperatorSession(null);
+            }}
+            onOpenDialpad={() => handleChangeViewGuarded('operations')}
           />
         ) : activeView === 'settings' ? (
           <SettingsView

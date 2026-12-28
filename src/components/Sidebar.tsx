@@ -11,6 +11,7 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  UserSearch,
   Users,
   X,
 } from 'lucide-react';
@@ -159,6 +160,22 @@ export function Sidebar({
               </span>
               <span className="text-xs font-mono tabular-nums text-slate-500">
                 {leadsCount}
+              </span>
+            </button>
+          )}
+
+          {canView('customers') && (
+            <button
+              type="button"
+              onClick={() => {
+                onChangeView('customers');
+                onCloseMobile();
+              }}
+              className={navBtnClass('customers')}
+            >
+              <span className="flex items-center gap-2.5">
+                <UserSearch className="w-4 h-4 shrink-0" />
+                Customers
               </span>
             </button>
           )}

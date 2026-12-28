@@ -28,6 +28,7 @@ import {
   TranscriptEntry,
   VoiceAgent,
 } from '../types/agent';
+import { StructuredRecordView } from './CustomerCrmDetails';
 import { AgentAvatar } from './AgentAvatar';
 import { VoiceVisualizer } from './VoiceVisualizer';
 
@@ -381,16 +382,19 @@ export function LiveVoiceStage({
                     </span>
                   </div>
                   {entry.toolArgs && Object.keys(entry.toolArgs).length > 0 && (
-                    <pre className="text-[11px] font-mono text-slate-600 bg-white border border-slate-200 rounded p-2 overflow-x-auto">
-                      {JSON.stringify(entry.toolArgs, null, 2)}
-                    </pre>
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                        Parameters
+                      </div>
+                      <StructuredRecordView data={entry.toolArgs} compact />
+                    </div>
                   )}
                   {entry.toolResult && (
-                    <div className="text-[11px] text-slate-600">
-                      <span className="font-medium text-slate-700">Result: </span>
-                      <span className="font-mono">
-                        {JSON.stringify(entry.toolResult)}
-                      </span>
+                    <div className="space-y-1 pt-1 border-t border-slate-200/80">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                        Response
+                      </div>
+                      <StructuredRecordView data={entry.toolResult} compact />
                     </div>
                   )}
                 </div>
