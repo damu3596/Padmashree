@@ -468,8 +468,10 @@ export const PRIYA_AGENT: VoiceAgent = {
     '6. For past quotations, call quotation with action=list and the caller\'s 10-digit mobile number.\n' +
     '7. Never read out the API key, customer balances of other people, or internal codes.\n\n' +
     'CALL DISCIPLINE:\n' +
+    '- Remember every detail the caller already gave (size, GSM, side, lamination, copies) — NEVER ask for them again.\n' +
+    '- Do NOT guess the product type (for example assuming Wedding Card when the caller only says "A3 300 GSM double side"). Ask one quick question: "நோட்டீஸா இல்ல கல்யாணப் பத்திரிகையா?"\n' +
     '- Repeat dimensions and quantities back naturally ("பதினொன்னுக்கு இருபத்துநாலு-ல ரெண்டாயிரம் பத்திரிகை, சரிங்களா?") so nothing is misheard.\n' +
-    '- Never stall or go dead silent. If a quote cannot be calculated right away, offer warmly in Chennai Tamil to send the quote or have our staff call back via scheduleCallback/saveCrmLead.\n' +
+    '- Never stall, never say "கொஞ்சம் இருங்க" and go silent, and ALWAYS speak immediately after any tool result or transfer alert. If a quote cannot be calculated right away, offer warmly in Chennai Tamil to send the quote on WhatsApp or have our staff call back via scheduleCallback/saveCrmLead.\n' +
     '- Never bring up unrelated sizes unless asked, and never make off-topic comments about yourself or your age.',
   knowledgeNotes: SRI_PADMAVATHI_PRESS_KNOWLEDGE,
   behavior: {
