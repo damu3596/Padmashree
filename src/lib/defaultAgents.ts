@@ -40,9 +40,6 @@ export const VOICE_PROFILES: VoiceProfile[] = [
   },
 ];
 
-export const PRINT_ESTIMATOR_API_URL =
-  'https://fluffy-slateblue-deer-15.hostingersite.com/api/estimate.php';
-
 export const PADMASHREE_CUSTOMER_LOOKUP_URL =
   'https://padmashree.com/api/customer_lookup/';
 
@@ -179,108 +176,9 @@ export const QUOTATION_API_TOOL: Omit<AgentTool, 'id'> = {
   ],
 };
 
-export const CALCULATE_PRINT_QUOTE_TOOL: Omit<AgentTool, 'id'> = {
-  name: 'calculatePrintQuote',
-  description:
-    'Live Padmashree Graphics print price calculator (INR, tax excluded). Call this whenever a caller asks for a printing rate or quote for Flyers, Wedding Cards/Covers, Unsize jobs, or Color Digital sheets. Quote directCustomerRate to direct retail callers; quotationRate is the internal/trade printing rate. If status is "review" (HTTP 422), tell the caller the exact warning briefly and offer a callback/WhatsApp quote.',
-  enabled: true,
-  webhook: {
-    url: PRINT_ESTIMATOR_API_URL,
-    method: 'POST',
-    timeoutMs: 6000,
-  },
-  parameters: [
-    {
-      name: 'calculator',
-      type: 'STRING',
-      description:
-        'Must be one of: "flyers", "cards", "unsize", "color". Use "flyers" for notices/pamphlets/A3/A4/A8/Crown, "cards" for standard Wedding Card or Wedding Cover, "unsize" for custom unsize cards/covers, "color" for 12x18 or 13x19 digital color sheets.',
-      required: true,
-    },
-    {
-      name: 'product',
-      type: 'STRING',
-      description:
-        'For "cards"/"unsize": "Wedding Card" or "Wedding Cover". For "color": "Art 300", "Art 170", "Art 130", "Art 100", "Paper Sticker", "Clear Sticker synthetic", "Bond 100", "Special Board", "Synthetic 125m", "Padmavathi Only", "Yellow Art". Omit for "flyers".',
-      required: false,
-    },
-    {
-      name: 'size',
-      type: 'STRING',
-      description:
-        'Exact size string. Flyers: "A3", "A4", "A8", "CROWN 1/2", "CROWN 1/4". Wedding Card: "A/3 (11x17)", "A/3 Wall (22x8.5)", "13.75 x 9.5 (10x15)", "19 x 6.75 (10x15)", "24 x 8.5", "11 x 24", "14 x 19", "28 x 9.25". Wedding Cover: "11.25 x 8.75 (A3)", "9.75 x 7.25 (10x15)", "8.75 x 5.75 (A4)", "7 X 4", "9 X 4", "12.5 x 8.75 (24 x 8.5)", "11.25 x 8.5 (24 x 11)". Unsize Wedding Card: "9x27,28,29", "14x19", "24x14". Color: "13x19" or "12x18".',
-      required: false,
-    },
-    {
-      name: 'paper',
-      type: 'STRING',
-      description:
-        'Exact paper string (for "flyers" and "cards"). Flyers: "80 Map litho", "90 Art", "100 Art", "130 Art", "170 Art". Wedding Card: "350 GSM (Nimbo Card)", "300 GSM (Nimbo Card)", "300 GSM (Card)", "210 GSM (Card)". Wedding Cover: "100 GSM (Cover)", "130 GSM (Cover)", "170 GSM (Cover)".',
-      required: false,
-    },
-    {
-      name: 'gsm',
-      type: 'STRING',
-      description:
-        'For "unsize" only: Wedding Card "210" or "300"; Wedding Cover "100", "130", "170", "210", or "300".',
-      required: false,
-    },
-    {
-      name: 'type',
-      type: 'STRING',
-      description: 'For Wedding Cover under "cards" only: "Machine Pasting" or "Wall".',
-      required: false,
-    },
-    {
-      name: 'side',
-      type: 'STRING',
-      description: 'Flyers: "Single" or "Double". Color: "S/S" (single) or "F/B" (front & back).',
-      required: false,
-    },
-    {
-      name: 'lamination',
-      type: 'STRING',
-      description:
-        'Cards/Unsize: "NONE", "GLASS" (for gloss), "MATT", or "3D". Color: "None", "Gloss", "Matt", "3D", "Velvet", or "Glitter".',
-      required: false,
-    },
-    {
-      name: 'profile',
-      type: 'STRING',
-      description: 'For "color" only: "None", "Simple", "Difficult", or "Complicate".',
-      required: false,
-    },
-    {
-      name: 'cutting',
-      type: 'STRING',
-      description: 'For "color" only: "No" or "Yes".',
-      required: false,
-    },
-    {
-      name: 'scoring',
-      type: 'STRING',
-      description: 'For "color" only: "No" or "Yes".',
-      required: false,
-    },
-    {
-      name: 'copies',
-      type: 'NUMBER',
-      description: 'Number of copies (for flyers, cards, unsize). A4 flyers minimum is 2000.',
-      required: false,
-    },
-    {
-      name: 'sheets',
-      type: 'NUMBER',
-      description: 'Number of digital sheets (for "color" calculator only).',
-      required: false,
-    },
-  ],
-};
-
 export const TOOL_LIBRARY: Omit<AgentTool, 'id'>[] = [
   CUSTOMER_LOOKUP_TOOL,
   QUOTATION_API_TOOL,
-  CALCULATE_PRINT_QUOTE_TOOL,
   {
     name: 'saveCrmLead',
     description:
@@ -587,7 +485,6 @@ export const PRIYA_AGENT: VoiceAgent = {
       ({
         customer_lookup: 'tool-crm-customer-lookup',
         quotation: 'tool-crm-quotation',
-        calculatePrintQuote: 'tool-calculate-print-quote',
         saveCrmLead: 'tool-save-crm-lead',
         sendWhatsAppCatalogue: 'tool-send-whatsapp-catalogue',
         requestQuotation: 'tool-request-quotation',

@@ -363,24 +363,12 @@ export function AgentBuilderPanel({
     setTestingToolId(tool.id);
 
     const sampleArgs: Record<string, unknown> =
-      tool.name === 'calculatePrintQuote'
-        ? {
-            calculator: 'flyers',
-            size: 'A4',
-            paper: '100 Art',
-            side: 'Single',
-            copies: 2000,
-          }
-        : tool.name === 'customer_lookup'
+      tool.name === 'customer_lookup'
         ? { mobile: '9999999999' }
         : tool.name === 'quotation'
         ? { action: 'options' }
         : {};
-    if (
-      tool.name !== 'calculatePrintQuote' &&
-      tool.name !== 'customer_lookup' &&
-      tool.name !== 'quotation'
-    ) {
+    if (tool.name !== 'customer_lookup' && tool.name !== 'quotation') {
       for (const p of tool.parameters) {
         if (!p.name) continue;
         if (p.type === 'NUMBER') sampleArgs[p.name] = 1000;

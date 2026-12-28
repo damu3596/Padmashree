@@ -76,9 +76,8 @@ function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
     }
   }
 
-  const freshCalcTool = PRIYA_AGENT.tools.find((t) => t.name === 'calculatePrintQuote');
-  if (freshCalcTool && !nextTools.some((t) => t.name === 'calculatePrintQuote')) {
-    nextTools.unshift(freshCalcTool);
+  if (nextTools.some((t) => t.name === 'calculatePrintQuote')) {
+    nextTools = nextTools.filter((t) => t.name !== 'calculatePrintQuote');
     changed = true;
   }
 
