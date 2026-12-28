@@ -3,9 +3,31 @@ import path from 'path';
 import type { CallSessionRecord } from '../src/types/agent';
 
 const SAMPLE_RATE = 16000;
-const MAX_RECORDING_SECONDS = 15 * 60; // 15 min cap (~28.8 MB at 16kHz 16-bit mono)
+const MAX_RECORDING_SECONDS = 15 * 60; // 15 min cap per call
 const MAX_SAMPLES = SAMPLE_RATE * MAX_RECORDING_SECONDS;
-const MAX_STORED_CALLS = 100;
+
+function parseBoundedEnvInt(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+// Sized for 500 calls/day × 10 days = 5,000 calls (+20% peak-day headroom = 6,000).
+const CALL_RETENTION_DAYS = parseBoundedEnvInt('CALL_RETENTION_DAYS', 10, 1, 90);
+const MAX_STORED_CALLS = parseBoundedEnvInt('MAX_STORED_CALLS', 6000, 100, 25000);
+// Default 8 kHz mono 16-bit WAV (~0.96 MB/min, telephony quality — halves VPS disk usage).
+// Set CALL_RECORDING_SAMPLE_RATE=16000 in .env for wideband WAV (~1.92 MB/min).
+const STORAGE_SAMPLE_RATE =
+  parseBoundedEnvInt('CALL_RECORDING_SAMPLE_RATE', 8000, 8000, 16000) >= 16000
+    ? 16000
+    : 8000;
 
 export const SAFE_CALL_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
 
@@ -40,12 +62,12 @@ interface TimelineSegment {
 }
 
 /**
- * Encodes 16-bit signed little-endian mono PCM at 16 kHz into a standard RIFF/WAVE Buffer.
+ * Encodes 16-bit signed little-endian mono PCM into a standard RIFF/WAVE Buffer.
  */
-export function encodeWav16kMono(pcm16: Buffer): Buffer {
+export function encodeWavMono(pcm16: Buffer, sampleRate: number): Buffer {
   const numChannels = 1;
   const bitsPerSample = 16;
-  const byteRate = SAMPLE_RATE * numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
   const blockAlign = numChannels * (bitsPerSample / 8);
   const dataSize = pcm16.length;
   const header = Buffer.alloc(44);
@@ -57,7 +79,7 @@ export function encodeWav16kMono(pcm16: Buffer): Buffer {
   header.writeUInt32LE(16, 16); // PCM format chunk size
   header.writeUInt16LE(1, 20); // PCM linear quantization
   header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(SAMPLE_RATE, 24);
+  header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(byteRate, 28);
   header.writeUInt16LE(blockAlign, 32);
   header.writeUInt16LE(bitsPerSample, 34);
@@ -65,6 +87,25 @@ export function encodeWav16kMono(pcm16: Buffer): Buffer {
   header.writeUInt32LE(dataSize, 40);
 
   return Buffer.concat([header, pcm16]);
+}
+
+/**
+ * Encodes 16-bit signed little-endian mono PCM at 16 kHz into a standard RIFF/WAVE Buffer.
+ */
+export function encodeWav16kMono(pcm16: Buffer): Buffer {
+  return encodeWavMono(pcm16, SAMPLE_RATE);
+}
+
+function downsamplePcm16kTo8k(pcm16k: Buffer): Buffer {
+  const inputSamples = Math.floor(pcm16k.length / 2);
+  const outputSamples = Math.floor(inputSamples / 2);
+  const out = Buffer.alloc(outputSamples * 2);
+  for (let i = 0; i < outputSamples; i++) {
+    const a = pcm16k.readInt16LE(i * 4);
+    const b = pcm16k.readInt16LE(i * 4 + 2);
+    out.writeInt16LE(Math.round((a + b) / 2), i * 2);
+  }
+  return out;
 }
 
 export interface FinalizedRecording {
@@ -212,7 +253,9 @@ export function createCallAudioRecorder() {
         pcmOut.writeInt16LE(val, i * 2);
       }
 
-      const wavBuffer = encodeWav16kMono(pcmOut);
+      const finalPcm =
+        STORAGE_SAMPLE_RATE === 8000 ? downsamplePcm16kTo8k(pcmOut) : pcmOut;
+      const wavBuffer = encodeWavMono(finalPcm, STORAGE_SAMPLE_RATE);
       ensureStorageDirs();
       fs.writeFileSync(filePath, wavBuffer);
 
@@ -228,10 +271,55 @@ export function createCallAudioRecorder() {
 
 let cachedCalls: CallSessionRecord[] | null = null;
 
+function deleteRecordingFile(callId: string): void {
+  const audioPath = resolveRecordingPath(callId);
+  if (audioPath && fs.existsSync(audioPath)) {
+    try {
+      fs.unlinkSync(audioPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+function pruneExpiredCalls(calls: CallSessionRecord[]): boolean {
+  const cutoffMs = Date.now() - CALL_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  let pruned = false;
+
+  // Sort newest first so overflow pruning always drops oldest calls
+  calls.sort(
+    (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+  );
+
+  // Drop calls older than CALL_RETENTION_DAYS
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const startedMs = new Date(calls[i].startedAt).getTime();
+    if (Number.isFinite(startedMs) && startedMs < cutoffMs) {
+      const [removed] = calls.splice(i, 1);
+      if (removed) {
+        deleteRecordingFile(removed.id);
+        pruned = true;
+      }
+    }
+  }
+
+  // Enforce hard safety cap (MAX_STORED_CALLS)
+  while (calls.length > MAX_STORED_CALLS) {
+    const removed = calls.pop();
+    if (removed) {
+      deleteRecordingFile(removed.id);
+      pruned = true;
+    }
+  }
+
+  return pruned;
+}
+
 function persistCallsToDisk(calls: CallSessionRecord[]): void {
   ensureStorageDirs();
   const tempPath = `${CALLS_DB_PATH}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(calls, null, 2), 'utf8');
+  // Compact JSON keeps calls.json small and fast to write even at 5,000–6,000 calls.
+  fs.writeFileSync(tempPath, JSON.stringify(calls), 'utf8');
   fs.renameSync(tempPath, CALLS_DB_PATH);
 }
 
@@ -247,7 +335,7 @@ export function loadStoredCalls(): CallSessionRecord[] {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       // Verify audio file existence for each stored record
-      cachedCalls = parsed.map((item: CallSessionRecord) => {
+      const hydrated = parsed.map((item: CallSessionRecord) => {
         const audioPath = resolveRecordingPath(item.id);
         const exists = Boolean(audioPath && fs.existsSync(audioPath));
         return {
@@ -256,6 +344,11 @@ export function loadStoredCalls(): CallSessionRecord[] {
           audioUrl: exists ? `/api/calls/${encodeURIComponent(item.id)}/audio` : null,
         };
       });
+      const pruned = pruneExpiredCalls(hydrated);
+      cachedCalls = hydrated;
+      if (pruned) {
+        persistCallsToDisk(hydrated);
+      }
       return cachedCalls;
     }
   } catch (err) {
@@ -263,6 +356,29 @@ export function loadStoredCalls(): CallSessionRecord[] {
   }
   cachedCalls = [];
   return cachedCalls;
+}
+
+export function getCallStorageRetentionInfo(): {
+  retentionDays: number;
+  maxStoredCalls: number;
+  sampleRate: number;
+  totalCalls: number;
+  totalAudioBytes: number;
+} {
+  const calls = loadStoredCalls();
+  let totalAudioBytes = 0;
+  for (const call of calls) {
+    if (typeof call.recordingBytes === 'number' && call.recordingBytes > 0) {
+      totalAudioBytes += call.recordingBytes;
+    }
+  }
+  return {
+    retentionDays: CALL_RETENTION_DAYS,
+    maxStoredCalls: MAX_STORED_CALLS,
+    sampleRate: STORAGE_SAMPLE_RATE,
+    totalCalls: calls.length,
+    totalAudioBytes,
+  };
 }
 
 export function getStoredCall(callId: string): CallSessionRecord | undefined {
@@ -279,25 +395,7 @@ export function upsertStoredCall(record: CallSessionRecord): CallSessionRecord {
     calls.unshift(record);
   }
 
-  // Sort newest first
-  calls.sort(
-    (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-  );
-
-  // Prune overflow records and their wav files
-  while (calls.length > MAX_STORED_CALLS) {
-    const removed = calls.pop();
-    if (removed) {
-      const removedPath = resolveRecordingPath(removed.id);
-      if (removedPath && fs.existsSync(removedPath)) {
-        try {
-          fs.unlinkSync(removedPath);
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-    }
-  }
+  pruneExpiredCalls(calls);
 
   cachedCalls = calls;
   persistCallsToDisk(calls);

@@ -19,11 +19,14 @@ import {
   formatTokens,
   formatUsd,
 } from '../lib/pricing';
-import { CallSessionRecord, PricingConfig } from '../types/agent';
+import { CallRetentionInfo, CallSessionRecord, PricingConfig } from '../types/agent';
+
+const PAGE_SIZE = 50;
 
 interface SessionHistoryViewProps {
   sessions: CallSessionRecord[];
   pricing: PricingConfig;
+  retention?: CallRetentionInfo | null;
   initialSelectedId?: string | null;
   isRefreshing?: boolean;
   onRefresh: () => void;
@@ -43,7 +46,10 @@ function formatBytes(bytes: number | undefined): string {
   if (bytes < 1024 * 1024) {
     return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function getSentimentClass(sentiment: string | undefined): string {
@@ -56,6 +62,7 @@ function getSentimentClass(sentiment: string | undefined): string {
 export function SessionHistoryView({
   sessions,
   pricing,
+  retention = null,
   initialSelectedId = null,
   isRefreshing = false,
   onRefresh,
@@ -65,6 +72,7 @@ export function SessionHistoryView({
 }: SessionHistoryViewProps) {
   const [search, setSearch] = useState('');
   const [channelFilter, setChannelFilter] = useState<'all' | 'telecmi' | 'web'>('all');
+  const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(
     initialSelectedId ?? sessions[0]?.id ?? null
   );
@@ -95,8 +103,13 @@ export function SessionHistoryView({
     });
   }, [channelFilter, search, sessions]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const pageStartIdx = (currentPage - 1) * PAGE_SIZE;
+  const pageItems = filtered.slice(pageStartIdx, pageStartIdx + PAGE_SIZE);
+
   const activeSession =
-    filtered.find((s) => s.id === selectedId) ?? filtered[0] ?? null;
+    filtered.find((s) => s.id === selectedId) ?? pageItems[0] ?? filtered[0] ?? null;
 
   const handleTriggerAnalyze = async (
     callId: string,
@@ -234,7 +247,14 @@ export function SessionHistoryView({
               Recorded Calls &amp; Overviews
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {filtered.length} of {sessions.length} stored calls · WAV audio, transcripts &amp; AI summaries
+              {filtered.length} of {sessions.length} stored calls
+              {retention
+                ? ` · ${retention.retentionDays}-day retention (up to ${retention.maxStoredCalls.toLocaleString()})${
+                    retention.totalAudioBytes > 0
+                      ? ` · ${formatBytes(retention.totalAudioBytes)}`
+                      : ''
+                  }`
+                : ' · WAV audio, transcripts & AI summaries'}
             </p>
           </div>
 
@@ -251,7 +271,10 @@ export function SessionHistoryView({
                 <button
                   key={tab.key}
                   type="button"
-                  onClick={() => setChannelFilter(tab.key)}
+                  onClick={() => {
+                    setChannelFilter(tab.key);
+                    setPage(1);
+                  }}
                   className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                     channelFilter === tab.key
                       ? 'bg-white text-slate-900 shadow-xs'
@@ -268,7 +291,10 @@ export function SessionHistoryView({
               <input
                 type="text"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 placeholder="Search overview or transcript..."
                 className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#F8F9FA] border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] focus:bg-white"
               />
@@ -299,7 +325,7 @@ export function SessionHistoryView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {filtered.map((session) => {
+              {pageItems.map((session) => {
                 const isSelected = activeSession?.id === session.id;
                 const channel =
                   session.channel === 'telecmi' ? 'telecmi' : 'web';
@@ -396,6 +422,36 @@ export function SessionHistoryView({
             </tbody>
           </table>
         </div>
+
+        {totalPages > 1 && (
+          <div className="px-6 py-2.5 border-t border-slate-200 bg-[#F8F9FA] flex items-center justify-between gap-3 text-xs text-slate-600">
+            <span className="font-mono tabular-nums">
+              Showing {pageStartIdx + 1}–{Math.min(pageStartIdx + PAGE_SIZE, filtered.length)} of{' '}
+              {filtered.length.toLocaleString()}
+            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Prev
+              </button>
+              <span className="px-2 font-mono tabular-nums text-slate-700">
+                {currentPage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Right/Main Call Recording, Overview & Transcript Inspector */}

@@ -141,6 +141,14 @@ export interface CallSessionRecord {
   transcript: TranscriptEntry[];
 }
 
+export interface CallRetentionInfo {
+  retentionDays: number;
+  maxStoredCalls: number;
+  sampleRate: number;
+  totalCalls: number;
+  totalAudioBytes: number;
+}
+
 export type TelecmiRegion = 'ind' | 'global';
 
 export interface TelecmiCallLog {

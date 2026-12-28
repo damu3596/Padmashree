@@ -15,6 +15,7 @@ import { PRIYA_AGENT, STARTER_AGENTS } from './lib/defaultAgents';
 import { useLiveVoiceSession } from './hooks/useLiveVoiceSession';
 import { DEFAULT_PRICING_CONFIG } from './lib/pricing';
 import {
+  CallRetentionInfo,
   CallSessionRecord,
   CustomerLead,
   LeadSyncConfig,
@@ -40,6 +41,16 @@ const DEFAULT_LEAD_SYNC_CONFIG: LeadSyncConfig = {
   lastTestStatus: null,
   lastTestMessage: null,
 };
+
+const TAMIL_SCRIPT_RE = /[\u0B80-\u0BFF]/;
+const CHENNAI_SLANG_MARKER = 'CHENNAI SPOKEN TAMIL ONLY';
+const PRIYA_CHENNAI_SLANG_LOCK =
+  'CHENNAI SPOKEN TAMIL ONLY — SOUND LIKE A REAL HUMAN, NOT AN AI (சென்னை பேச்சுத் தமிழ் மட்டும்):\n' +
+  '- Speak strictly in relaxed, everyday Chennai colloquial spoken Tamil with polite "-ங்க / -ங்களா" endings (e.g., "வணக்கங்க, சொல்லுங்க", "பாத்துட்டுச் சொல்றேன்", "குடுத்துறேன்", "போட்டுருக்காங்க", "ஆயிடுச்சு", "வரலைங்களே", "அப்படிங்களா?", "கொஞ்சம் இருங்க", "சரிங்க", "மன்னிச்சுக்கோங்க", "ரொம்ப நன்றிங்க").\n' +
+  '- NEVER use stiff textbook Senthamizh ("உதவ முடியும்", "அழைப்பிதழ்", "அச்சிடும் பணி", "விலைப்பட்டியல்", "காத்திருங்கள்", "அனுப்பப்பட்டுள்ளது", "நிச்சயமாக"). Use real spoken words ("கல்யாணப் பத்திரிகை", "அச்சு வேலை", "விலை", "ரெண்டாயிரம்", "அஞ்நூறு").\n' +
+  '- Keep replies short, calm, and brisk (1–2 crisp lines per turn) with gentle confirmation cadence on numbers/sizes and warm empathy if delayed.\n' +
+  '- Zero English sentences or filler words ("hello", "hi", "ok", "sorry", "thank you", "please", "sir", "madam"). Always reply strictly in natural Chennai spoken Tamil even if the caller speaks English or Tanglish.\n' +
+  '- Translate any English CRM/tool "speech" text, status, or error naturally into casual Chennai Tamil instead of reading English.';
 
 function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
   if (agent.id !== PRIYA_AGENT.id) return agent;
@@ -82,7 +93,77 @@ function upgradePriyaSaveLeadTool(agent: VoiceAgent): VoiceAgent {
     changed = true;
   }
 
-  return changed ? { ...agent, tools: nextTools } : agent;
+  let openingGreeting = agent.openingGreeting;
+  let knownCallerGreeting = agent.knownCallerGreeting;
+  let outboundGreeting = agent.outboundGreeting;
+  let systemInstruction = agent.systemInstruction;
+  let knowledgeNotes = agent.knowledgeNotes;
+
+  if (
+    !TAMIL_SCRIPT_RE.test(openingGreeting ?? '') ||
+    (openingGreeting ?? '').includes('நான் உங்களுக்கு எப்படி உதவ முடியும்')
+  ) {
+    openingGreeting = PRIYA_AGENT.openingGreeting;
+    changed = true;
+  }
+  if (
+    !TAMIL_SCRIPT_RE.test(knownCallerGreeting ?? '') ||
+    (knownCallerGreeting ?? '').includes('நான் உங்களுக்கு எப்படி உதவ முடியும்')
+  ) {
+    knownCallerGreeting = PRIYA_AGENT.knownCallerGreeting;
+    changed = true;
+  }
+  if (
+    !TAMIL_SCRIPT_RE.test(outboundGreeting ?? '') ||
+    (outboundGreeting ?? '').includes('உங்கள் திருமண அழைப்பிதழ் விசாரணை குறித்து')
+  ) {
+    outboundGreeting = PRIYA_AGENT.outboundGreeting;
+    changed = true;
+  }
+
+  if (!systemInstruction.includes(CHENNAI_SLANG_MARKER)) {
+    const cleaned = systemInstruction
+      .replace(
+        /STRICT TAMIL-ONLY LANGUAGE LOCK[\s\S]*?(?=\n\nPADMASHREE CRM|\n\n[A-Z]|$)/i,
+        ''
+      )
+      .replace(
+        /LANGUAGE LOCK:\s*\n-\s*Always stay in the caller's language[^\n]*\n?/i,
+        ''
+      )
+      .trim();
+    systemInstruction = `${PRIYA_CHENNAI_SLANG_LOCK}\n\n${cleaned}`;
+    changed = true;
+  }
+
+  if (
+    typeof knowledgeNotes === 'string' &&
+    (/Languages:\s*English,\s*Tamil/i.test(knowledgeNotes) ||
+      knowledgeNotes.includes('Spoken Language: Strictly Tamil only'))
+  ) {
+    knowledgeNotes = knowledgeNotes
+      .replace(
+        /Languages:\s*English,[^\n]*/i,
+        'Spoken Style: Strictly native Chennai colloquial spoken Tamil only (சென்னை பேச்சுத் தமிழ் மட்டும்). Never use stiff textbook Senthamizh and never speak English, Hindi, or Telugu.'
+      )
+      .replace(
+        /Spoken Language:\s*Strictly Tamil only[^\n]*/i,
+        'Spoken Style: Strictly native Chennai colloquial spoken Tamil only (சென்னை பேச்சுத் தமிழ் மட்டும்). Never use stiff textbook Senthamizh and never speak English, Hindi, or Telugu.'
+      );
+    changed = true;
+  }
+
+  return changed
+    ? {
+        ...agent,
+        tools: nextTools,
+        openingGreeting,
+        knownCallerGreeting,
+        outboundGreeting,
+        systemInstruction,
+        knowledgeNotes,
+      }
+    : agent;
 }
 
 function loadStoredAgents(): VoiceAgent[] {
@@ -161,6 +242,7 @@ export default function App() {
   const [selectedAgentId, setSelectedAgentId] = useState<string>(PRIYA_AGENT.id);
   const [history, setHistory] = useState<CallSessionRecord[]>(loadStoredHistory);
   const [serverCalls, setServerCalls] = useState<CallSessionRecord[]>([]);
+  const [callRetention, setCallRetention] = useState<CallRetentionInfo | null>(null);
   const [isRefreshingCalls, setIsRefreshingCalls] = useState(false);
   const [leads, setLeads] = useState<CustomerLead[]>([]);
   const [leadSyncConfig, setLeadSyncConfig] = useState<LeadSyncConfig>(
@@ -267,6 +349,9 @@ export default function App() {
         if (Array.isArray(data.calls)) {
           setServerCalls(data.calls as CallSessionRecord[]);
         }
+        if (data.retention && typeof data.retention === 'object') {
+          setCallRetention(data.retention as CallRetentionInfo);
+        }
       }
     } catch {
       // ignore transient network errors
@@ -323,7 +408,7 @@ export default function App() {
     if (!hasPendingOverviews && activeView !== 'history' && activeView !== 'billing') {
       return;
     }
-    const intervalMs = hasPendingOverviews ? 3000 : 12000;
+    const intervalMs = hasPendingOverviews ? 3000 : 30000;
     const timer = window.setInterval(() => {
       void fetchServerCalls();
     }, intervalMs);
@@ -864,6 +949,7 @@ export default function App() {
             key={focusedCallId ?? 'all-recordings'}
             sessions={allRecordedCalls}
             pricing={pricing}
+            retention={callRetention}
             initialSelectedId={focusedCallId}
             isRefreshing={isRefreshingCalls}
             onRefresh={() => void fetchServerCalls()}
