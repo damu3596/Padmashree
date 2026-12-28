@@ -5982,10 +5982,12 @@ async function startServer() {
     // Paced outbound 20ms PCM frame sender (640 bytes @ 16kHz, 320 bytes @ 8kHz)
     const frameByteSize = (telecmiSampleRate * 2 * 20) / 1000;
     let outboundPcmQueue: Buffer = Buffer.alloc(0);
-    // Half-duplex echo gate: replace caller audio with silence while AI audio plays + 220ms tail
+    let telecmiLastOutboundAudioAtMs = 0;
+    let telecmiTurnCompletePendingFlush = false;
+    // Half-duplex echo gate: replace caller audio with silence while full AI frames play + 220ms tail
     let telecmiAiSpeakingUntilMs = 0;
     const isTelecmiAiPlaybackActive = () =>
-      outboundPcmQueue.length > 0 || Date.now() < telecmiAiSpeakingUntilMs;
+      outboundPcmQueue.length >= frameByteSize || Date.now() < telecmiAiSpeakingUntilMs;
 
     // Unified anti-silence recovery watchdog state (prevents long dead-air stalls on phone lines)
     let telecmiAwaitingReplySinceMs: number | null = null;
@@ -6042,6 +6044,20 @@ async function startServer() {
           telecmiAiSpeakingUntilMs = Date.now() + 220;
         }
         telecmiWs.send(chunk, { binary: true });
+      } else if (
+        outboundPcmQueue.length > 0 &&
+        (telecmiTurnCompletePendingFlush || Date.now() - telecmiLastOutboundAudioAtMs >= 120)
+      ) {
+        const tailLen = outboundPcmQueue.length;
+        const padded = Buffer.alloc(frameByteSize, 0);
+        outboundPcmQueue.copy(padded);
+        outboundPcmQueue = Buffer.alloc(0);
+        telecmiTurnCompletePendingFlush = false;
+        if (!liveTakeover.isHumanControlled(callLog.id)) {
+          telecmiAiSpeakingUntilMs = Date.now() + 220;
+        }
+        logVoiceDiag('telecmi', callLog.id, 'partial_tail_flushed', { bytes: tailLen });
+        telecmiWs.send(padded, { binary: true });
       }
     }, 20);
 
@@ -6290,6 +6306,7 @@ async function startServer() {
 
             if (content?.turnComplete) {
               currentTurnRole = null;
+              telecmiTurnCompletePendingFlush = true;
               if (!telecmiTurnHadAudio && telecmiToolInFlight === 0) {
                 logVoiceDiag('telecmi', callLog.id, 'turn_complete_no_audio', {
                   hadOutputText: telecmiTurnHadOutputText,
@@ -6330,6 +6347,8 @@ async function startServer() {
                     ? pcm16k
                     : resamplePcm16(pcm24k, 24000, telecmiSampleRate);
                 outboundPcmQueue = Buffer.concat([outboundPcmQueue, resampled]);
+                telecmiLastOutboundAudioAtMs = Date.now();
+                telecmiTurnCompletePendingFlush = false;
                 telecmiAiSpeakingUntilMs = Date.now() + 220;
               }
             }
@@ -6610,10 +6629,13 @@ async function startServer() {
     let isClosing = false;
     let currentTurnRole: 'user' | 'agent' | null = null;
     let outboundQueue: Buffer = Buffer.alloc(0);
-    // Half-duplex echo gate: replace caller audio with silence while AI audio plays + 220ms tail
+    let sipLastOutboundAudioAtMs = 0;
+    let sipTurnCompletePendingFlush = false;
+    const sipSilenceByte = codec === 'alaw' ? 0xd5 : codec === 'ulaw' ? 0xff : 0x00;
+    // Half-duplex echo gate: replace caller audio with silence while full AI frames play + 220ms tail
     let sipAiSpeakingUntilMs = 0;
     const isSipAiPlaybackActive = () =>
-      outboundQueue.length > 0 || Date.now() < sipAiSpeakingUntilMs;
+      outboundQueue.length >= frameBytes || Date.now() < sipAiSpeakingUntilMs;
 
     // Unified anti-silence recovery watchdog state for SIP Trunk calls
     let sipAwaitingReplySinceMs: number | null = null;
@@ -6787,6 +6809,47 @@ async function startServer() {
     };
 
     // Pace encoded SIP audio frames every 20ms back to Indian Cloud Provider or SIP gateway
+    const sendSipFrame = (chunk: Buffer) => {
+      try {
+        if (indianProvider === 'exotel') {
+          outboundSeq += 1;
+          sipWs.send(
+            JSON.stringify({
+              event: 'media',
+              stream_sid: providerStreamSid,
+              sequence_number: String(outboundSeq),
+              media: { payload: chunk.toString('base64') },
+            })
+          );
+        } else if (indianProvider === 'plivo') {
+          sipWs.send(
+            JSON.stringify({
+              event: 'playAudio',
+              media: {
+                contentType: codec === 'ulaw' ? 'audio/x-mulaw' : 'audio/x-l16',
+                sampleRate: codec === 'pcm16' ? 16000 : 8000,
+                payload: chunk.toString('base64'),
+              },
+            })
+          );
+        } else if (indianProvider === 'smartflo') {
+          outboundSeq += 1;
+          sipWs.send(
+            JSON.stringify({
+              event: 'media',
+              streamSid: providerStreamSid,
+              sequenceNumber: String(outboundSeq),
+              media: { payload: chunk.toString('base64') },
+            })
+          );
+        } else {
+          sipWs.send(chunk, { binary: true });
+        }
+      } catch {
+        pendingLostPackets += 1;
+      }
+    };
+
     const paceTimer = setInterval(() => {
       if (isClosing || sipWs.readyState !== WebSocket.OPEN) return;
       if (outboundQueue.length >= frameBytes) {
@@ -6795,44 +6858,21 @@ async function startServer() {
         if (!liveTakeover.isHumanControlled(callLog.id)) {
           sipAiSpeakingUntilMs = Date.now() + 220;
         }
-        try {
-          if (indianProvider === 'exotel') {
-            outboundSeq += 1;
-            sipWs.send(
-              JSON.stringify({
-                event: 'media',
-                stream_sid: providerStreamSid,
-                sequence_number: String(outboundSeq),
-                media: { payload: chunk.toString('base64') },
-              })
-            );
-          } else if (indianProvider === 'plivo') {
-            sipWs.send(
-              JSON.stringify({
-                event: 'playAudio',
-                media: {
-                  contentType: codec === 'ulaw' ? 'audio/x-mulaw' : 'audio/x-l16',
-                  sampleRate: codec === 'pcm16' ? 16000 : 8000,
-                  payload: chunk.toString('base64'),
-                },
-              })
-            );
-          } else if (indianProvider === 'smartflo') {
-            outboundSeq += 1;
-            sipWs.send(
-              JSON.stringify({
-                event: 'media',
-                streamSid: providerStreamSid,
-                sequenceNumber: String(outboundSeq),
-                media: { payload: chunk.toString('base64') },
-              })
-            );
-          } else {
-            sipWs.send(chunk, { binary: true });
-          }
-        } catch {
-          pendingLostPackets += 1;
+        sendSipFrame(chunk);
+      } else if (
+        outboundQueue.length > 0 &&
+        (sipTurnCompletePendingFlush || Date.now() - sipLastOutboundAudioAtMs >= 120)
+      ) {
+        const tailLen = outboundQueue.length;
+        const padded = Buffer.alloc(frameBytes, sipSilenceByte);
+        outboundQueue.copy(padded);
+        outboundQueue = Buffer.alloc(0);
+        sipTurnCompletePendingFlush = false;
+        if (!liveTakeover.isHumanControlled(callLog.id)) {
+          sipAiSpeakingUntilMs = Date.now() + 220;
         }
+        logVoiceDiag('sip', callLog.id, 'partial_tail_flushed', { bytes: tailLen, codec });
+        sendSipFrame(padded);
       }
     }, 20);
 
@@ -6940,6 +6980,7 @@ async function startServer() {
         },
         clearOutboundAudio: () => {
           outboundQueue = Buffer.alloc(0);
+          sipTurnCompletePendingFlush = false;
         },
         onHandBackToAi: () => {
           if (isClosing || !liveSession) return;
@@ -7034,6 +7075,7 @@ async function startServer() {
 
             if (content?.turnComplete) {
               currentTurnRole = null;
+              sipTurnCompletePendingFlush = true;
               if (!sipTurnHadAudio && sipToolInFlight === 0) {
                 logVoiceDiag('sip', callLog.id, 'turn_complete_no_audio', {
                   hadOutputText: sipTurnHadOutputText,
@@ -7071,6 +7113,8 @@ async function startServer() {
                 liveTakeover.forwardAgentAudio(callLog.id, pcm16k);
                 const wireAudio = pcm24kToSipFrame(pcm24k, codec);
                 outboundQueue = Buffer.concat([outboundQueue, wireAudio]);
+                sipLastOutboundAudioAtMs = Date.now();
+                sipTurnCompletePendingFlush = false;
                 sipAiSpeakingUntilMs = Date.now() + 220;
               }
             }
