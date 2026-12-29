@@ -33,8 +33,18 @@ import type {
   TokenUsage,
   TranscriptEntry,
   VoiceAgent,
+  VoiceEngineId,
   VoiceName,
 } from './src/types/agent';
+import {
+  createSarvamRealtimeSession,
+  isSarvamConfigured,
+  normalizeSarvamLanguage,
+  normalizeSarvamPace,
+  normalizeSarvamSpeaker,
+  synthesizeSarvamPreviewPcm24k,
+  type SarvamRealtimeSession,
+} from './server/sarvamRealtime';
 import {
   PADMASHREE_CUSTOMER_LOOKUP_URL,
   PADMASHREE_QUOTATION_API_URL,
@@ -2162,11 +2172,22 @@ function sanitizeIncomingAgent(raw: unknown): VoiceAgent | null {
     ? (candidate.model as LiveModelId)
     : 'gemini-3.8-live';
 
+  const voiceEngine: VoiceEngineId =
+    candidate.voiceEngine === 'sarvam' ? 'sarvam' : 'gemini-live';
+  const tamilOnlyCandidate =
+    candidate.id === PRIYA_AGENT_ID ||
+    (candidate.name ?? '').trim().toLowerCase() === 'priya' ||
+    String(candidate.systemInstruction ?? '').toLowerCase().includes('tamil only');
+
   return {
     id: typeof candidate.id === 'string' ? candidate.id.slice(0, 80) : `agent-${Date.now()}`,
     name: candidate.name.trim().slice(0, 64),
     role: typeof candidate.role === 'string' ? candidate.role.trim().slice(0, 100) : '',
+    voiceEngine,
     voice,
+    sarvamSpeaker: normalizeSarvamSpeaker(candidate.sarvamSpeaker),
+    sarvamLanguageCode: normalizeSarvamLanguage(candidate.sarvamLanguageCode, tamilOnlyCandidate),
+    sarvamPace: normalizeSarvamPace(candidate.sarvamPace),
     model,
     thinkingLevel:
       candidate.thinkingLevel === 'LOW' || candidate.thinkingLevel === 'HIGH'
@@ -2222,6 +2243,14 @@ async function startServer() {
   // 1. Health endpoint
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // 1a-0. Voice engine availability flags (booleans only, never exposes secrets)
+  app.get('/api/voice-engines/status', (_req, res) => {
+    res.json({
+      geminiLiveConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      sarvamConfigured: isSarvamConfigured(),
+    });
   });
 
   // 1a. Check whether an allowlisted tool secret env var is configured (boolean only, never returns the secret)
@@ -2982,6 +3011,51 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Error generating voice preview:', err);
+      return res.status(500).json({ error: formatApiError(err) });
+    }
+  });
+
+  // 3b. Real Voice Preview via Sarvam AI Bulbul v3 TTS (returns 24kHz mono WAV)
+  app.post('/api/voice/preview-sarvam', async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!text || text.length > 400) {
+        return res.status(400).json({ error: 'Preview text must be between 1 and 400 characters.' });
+      }
+      if (!isSarvamConfigured()) {
+        return res.status(503).json({
+          error: 'SARVAM_API_KEY is not set on the server yet. Add it to your server .env / Secrets and restart.',
+        });
+      }
+      const tamilOnly = Boolean(req.body?.tamilOnly);
+      const pcmBase64 = await synthesizeSarvamPreviewPcm24k(
+        text,
+        req.body?.speaker,
+        req.body?.languageCode,
+        req.body?.pace,
+        tamilOnly
+      );
+      const pcm = Buffer.from(pcmBase64, 'base64');
+      const header = Buffer.alloc(44);
+      header.write('RIFF', 0);
+      header.writeUInt32LE(36 + pcm.length, 4);
+      header.write('WAVE', 8);
+      header.write('fmt ', 12);
+      header.writeUInt32LE(16, 16);
+      header.writeUInt16LE(1, 20);
+      header.writeUInt16LE(1, 22);
+      header.writeUInt32LE(24000, 24);
+      header.writeUInt32LE(48000, 28);
+      header.writeUInt16LE(2, 32);
+      header.writeUInt16LE(16, 34);
+      header.write('data', 36);
+      header.writeUInt32LE(pcm.length, 40);
+      return res.json({
+        audioBase64: Buffer.concat([header, pcm]).toString('base64'),
+        mimeType: 'audio/wav',
+      });
+    } catch (err) {
+      console.error('Error generating Sarvam voice preview:', err);
       return res.status(500).json({ error: formatApiError(err) });
     }
   });
@@ -5319,6 +5393,7 @@ async function startServer() {
 
   wss.on('connection', (clientWs: WebSocket) => {
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let sarvamSession: SarvamRealtimeSession | null = null;
     let sessionPromise: Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>> | null = null;
     let isExtendedThinking = false;
     let isClosing = false;
@@ -5474,6 +5549,14 @@ async function startServer() {
         liveOps.unregisterCall(webCallId);
       }
       persistWebCallAndAnalyze();
+      if (sarvamSession) {
+        try {
+          sarvamSession.close();
+        } catch {
+          // ignore close errors
+        }
+        sarvamSession = null;
+      }
       if (liveSession) {
         try {
           liveSession.close();
@@ -5489,7 +5572,7 @@ async function startServer() {
         const msg = JSON.parse(raw.toString());
 
         if (msg.type === 'start') {
-          if (sessionPromise) return;
+          if (sessionPromise || sarvamSession) return;
           const agent = msg.agent as VoiceAgent | undefined;
           if (!agent) {
             sendToClient({ type: 'error', message: 'Missing agent configuration.' });
@@ -5518,6 +5601,168 @@ async function startServer() {
             isExtendedThinking,
             agent.id
           );
+
+          if (agent.voiceEngine === 'sarvam') {
+            if (!isSarvamConfigured()) {
+              sendToClient({
+                type: 'error',
+                message: 'SARVAM_API_KEY is not configured on the server yet. Add it to your server .env / Secrets and restart.',
+              });
+              return;
+            }
+            const tamilOnly = isTamilOnlyAgent(agent);
+            sarvamSession = await createSarvamRealtimeSession({
+              channel: 'web',
+              callId: webCallId,
+              agent,
+              systemInstruction: buildSystemInstruction(agent),
+              tamilOnly,
+              functionDeclarations,
+              ai,
+              executeTool: async (toolName, args) => {
+                const { result, capturedLead } = await executeAgentToolWithTimeout(
+                  toolName,
+                  args,
+                  {
+                    callId: webCallId,
+                    channel: 'web',
+                    agentId: agent.id,
+                    agentName: agent.name,
+                    agentTools: agent.tools,
+                    googleAccessToken: webGoogleAccessToken,
+                    onCrmLookup: (crmInfo) => {
+                      liveOps.updateCall(webCallId, {
+                        crmInfo,
+                        ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                      });
+                    },
+                  }
+                );
+                return {
+                  result,
+                  compactResult: compactToolResponseForLiveModel(result),
+                  capturedLead,
+                };
+              },
+              onInputTranscript: (text) => {
+                appendWebTranscript('user', text);
+                liveOps.updateCall(webCallId, {
+                  activity: 'listening',
+                  turnCount: webTranscript.filter((e) => e.role !== 'tool').length,
+                  lastUtterance: text,
+                });
+                sendToClient({ type: 'input_transcript', text });
+              },
+              onOutputTranscript: (text) => {
+                appendWebTranscript('agent', text);
+                liveOps.updateCall(webCallId, {
+                  activity: 'speaking',
+                  turnCount: webTranscript.filter((e) => e.role !== 'tool').length,
+                  lastUtterance: text,
+                });
+                sendToClient({ type: 'output_transcript', text });
+              },
+              onAudio24k: (pcm24k) => {
+                liveOps.updateCall(webCallId, { activity: 'speaking' });
+                if (audioRecorder) {
+                  audioRecorder.appendAgentPcm16k(resamplePcm16(pcm24k, 24000, 16000));
+                }
+                sendToClient({ type: 'audio', data: pcm24k.toString('base64') });
+              },
+              onTurnComplete: () => {
+                webCurrentTurnRole = null;
+                liveOps.updateCall(webCallId, { activity: 'listening' });
+                sendToClient({ type: 'turn_complete' });
+              },
+              onToolComplete: (id, toolName, args, result, capturedLead) => {
+                webTranscript.push({
+                  id: `tool-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  role: 'tool',
+                  text: `Executed ${toolName}`,
+                  timestamp: new Date().toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  }),
+                  toolName,
+                  toolArgs: args,
+                  toolResult: result,
+                });
+                liveOps.updateCall(webCallId, {
+                  toolCallCount: webTranscript.filter((e) => e.role === 'tool').length,
+                });
+                sendToClient({
+                  type: 'tool_call',
+                  id,
+                  name: toolName,
+                  args,
+                  result,
+                  timestamp: new Date().toISOString(),
+                });
+                if (capturedLead) {
+                  sendToClient({ type: 'lead_captured', lead: capturedLead });
+                }
+              },
+              onUsage: (u) => {
+                const updatedUsage = usageTracker.recordUsage({
+                  promptTokenCount: u.inputTokens,
+                  responseTokenCount: u.outputTokens,
+                  totalTokenCount: u.totalTokens,
+                });
+                liveOps.updateCall(webCallId, { usage: updatedUsage });
+                sendToClient({ type: 'usage', usage: updatedUsage });
+              },
+              onError: (errMsg) => {
+                sendToClient({ type: 'error', message: errMsg });
+              },
+              onClose: (code, reason) => {
+                if (webCallId) liveOps.unregisterCall(webCallId);
+                persistWebCallAndAnalyze();
+                if (!isClosing && code && code !== 1000 && code !== 1005) {
+                  sendToClient({
+                    type: 'error',
+                    message: reason || `Sarvam voice session closed (code ${code}).`,
+                  });
+                } else {
+                  sendToClient({ type: 'closed' });
+                }
+              },
+            });
+
+            if (isClosing) {
+              closeLiveSession();
+              return;
+            }
+            webCallStartedAtMs = Date.now();
+            audioRecorder = createCallAudioRecorder();
+            liveOps.registerCall({
+              id: webCallId,
+              channel: 'web',
+              direction: webCallMode,
+              from: 'Browser Mic',
+              to: agent.name,
+              agentId: agent.id,
+              agentName: agent.name,
+              voice,
+              model,
+              startedAt: new Date(webCallStartedAtMs).toISOString(),
+              status: 'live',
+              activity: 'listening',
+              turnCount: 0,
+              toolCallCount: 0,
+              lastUtterance: `Sarvam AI (${normalizeSarvamSpeaker(agent.sarvamSpeaker)}) connected`,
+              usage: createEmptyTokenUsage(),
+            });
+            sendToClient({ type: 'ready', callId: webCallId });
+            const greetingToSpeak =
+              webCallMode === 'outbound' && agent.outboundGreeting?.trim()
+                ? agent.outboundGreeting.trim()
+                : agent.openingGreeting?.trim();
+            if (agent.behavior?.speakFirstOnConnect && greetingToSpeak) {
+              sarvamSession.speakGreeting(greetingToSpeak);
+            }
+            return;
+          }
 
           const liveConfig: Record<string, unknown> = {
             responseModalities: [Modality.AUDIO],
@@ -5834,8 +6079,15 @@ async function startServer() {
         }
 
         if (msg.type === 'audio' && typeof msg.data === 'string') {
+          const pcmBuf = Buffer.from(msg.data, 'base64');
           if (audioRecorder && !isClosing) {
-            audioRecorder.appendCallerPcm16k(Buffer.from(msg.data, 'base64'));
+            audioRecorder.appendCallerPcm16k(pcmBuf);
+          }
+          if (sarvamSession && !isClosing) {
+            if (!sarvamSession.isSpeaking()) {
+              sarvamSession.sendPcm16k(pcmBuf);
+            }
+            return;
           }
           if (sessionPromise) {
             const active = await sessionPromise;
@@ -5852,6 +6104,10 @@ async function startServer() {
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          if (sarvamSession && !isClosing) {
+            sarvamSession.sendTextTurn(msg.text.trim());
+            return;
+          }
           webCurrentTurnRole = null;
           appendWebTranscript('user', msg.text.trim());
           webCurrentTurnRole = null;
@@ -5974,6 +6230,7 @@ async function startServer() {
     });
 
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let sarvamTelecmiSession: SarvamRealtimeSession | null = null;
     let isClosing = false;
     let currentTurnRole: 'user' | 'agent' | null = null;
     const usageTracker = createLiveUsageTracker();
@@ -6167,6 +6424,14 @@ async function startServer() {
         },
       });
 
+      if (sarvamTelecmiSession) {
+        try {
+          sarvamTelecmiSession.close();
+        } catch {
+          // ignore
+        }
+        sarvamTelecmiSession = null;
+      }
       if (liveSession) {
         try {
           liveSession.close();
@@ -6224,12 +6489,18 @@ async function startServer() {
           outboundPcmQueue = Buffer.alloc(0);
         },
         onHandBackToAi: () => {
-          if (isClosing || !liveSession) return;
+          if (isClosing) return;
+          const handbackPrompt = isTamilOnlyAgent(agent)
+            ? 'நம்ம ஆளுங்க கஸ்டமர்கிட்ட பேசிட்டாங்க, இப்ப திரும்ப என்கிட்டயே லைன் குடுத்திருக்காங்க. வேற ஏதாவது கேக்கணுமான்னு நம்ம இயல்பான சென்னை பேச்சுத் தமிழ்ல ரொம்ப அன்பா, சின்ன வரியா கேளுங்க. புத்தகத் தமிழ் வேணாம், ஆங்கிலமும் வேணாம்.'
+            : 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.';
+          if (sarvamTelecmiSession) {
+            sarvamTelecmiSession.sendTextTurn(handbackPrompt, { echoAsUserTranscript: false });
+            return;
+          }
+          if (!liveSession) return;
           try {
             liveSession.sendRealtimeInput({
-              text: isTamilOnlyAgent(agent)
-                ? 'நம்ம ஆளுங்க கஸ்டமர்கிட்ட பேசிட்டாங்க, இப்ப திரும்ப என்கிட்டயே லைன் குடுத்திருக்காங்க. வேற ஏதாவது கேக்கணுமான்னு நம்ம இயல்பான சென்னை பேச்சுத் தமிழ்ல ரொம்ப அன்பா, சின்ன வரியா கேளுங்க. புத்தகத் தமிழ் வேணாம், ஆங்கிலமும் வேணாம்.'
-                : 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.',
+              text: handbackPrompt,
             });
           } catch {
             // ignore
@@ -6251,6 +6522,121 @@ async function startServer() {
       const telecmiSystemInstruction = telecmiCallerCtx.systemPromptAddon
         ? `${buildSystemInstruction(agent)}\n\n${telecmiCallerCtx.systemPromptAddon}`
         : buildSystemInstruction(agent);
+
+      if (agent.voiceEngine === 'sarvam') {
+        const tamilOnly = isTamilOnlyAgent(agent);
+        sarvamTelecmiSession = await createSarvamRealtimeSession({
+          channel: 'telecmi',
+          callId: callLog.id,
+          agent,
+          systemInstruction: telecmiSystemInstruction,
+          tamilOnly,
+          functionDeclarations,
+          ai,
+          executeTool: async (toolName, args) => {
+            const { result, capturedLead } = await executeAgentToolWithTimeout(toolName, args, {
+              callId: callLog.id,
+              channel: 'telecmi',
+              callerPhone: direction === 'inbound' ? fromNumber : toNumber,
+              agentId: agent.id,
+              agentName: agent.name,
+              agentTools: agent.tools,
+              onRequestTransfer: (info) => liveTakeover.requestTransfer(callLog.id, info),
+              onCrmLookup: (crmInfo) => {
+                liveOps.updateCall(callLog.id, {
+                  crmInfo,
+                  ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                });
+              },
+            });
+            return {
+              result,
+              compactResult: compactToolResponseForLiveModel(result),
+              capturedLead,
+            };
+          },
+          onInputTranscript: (text) => appendCallTranscript('user', text),
+          onOutputTranscript: (text) => appendCallTranscript('agent', text),
+          onAudio24k: (pcm24k) => {
+            if (liveTakeover.isHumanControlled(callLog.id)) return;
+            usageTracker.markTurnActivity();
+            liveOps.updateCall(callLog.id, { activity: 'speaking' });
+            const pcm16k = resamplePcm16(pcm24k, 24000, 16000);
+            telecmiRecorder.appendAgentPcm16k(pcm16k);
+            liveTakeover.forwardAgentAudio(callLog.id, pcm16k);
+            const resampled =
+              telecmiSampleRate === 16000
+                ? pcm16k
+                : resamplePcm16(pcm24k, 24000, telecmiSampleRate);
+            outboundPcmQueue = Buffer.concat([outboundPcmQueue, resampled]);
+            telecmiLastOutboundAudioAtMs = Date.now();
+            telecmiTurnCompletePendingFlush = false;
+            telecmiAiSpeakingUntilMs = Date.now() + 220;
+          },
+          onTurnComplete: () => {
+            currentTurnRole = null;
+            telecmiTurnCompletePendingFlush = true;
+            callLog.usage = usageTracker.commitTurn();
+            liveOps.updateCall(callLog.id, {
+              activity: 'listening',
+              usage: callLog.usage,
+            });
+          },
+          onToolComplete: (_id, toolName, args, result) => {
+            callLog.transcript.push({
+              id: `tool-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              role: 'tool',
+              text: `Executed ${toolName}`,
+              timestamp: new Date().toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              }),
+              toolName,
+              toolArgs: args,
+              toolResult: result,
+            });
+            liveOps.updateCall(callLog.id, {
+              toolCallCount: callLog.transcript.filter((e) => e.role === 'tool').length,
+            });
+          },
+          onUsage: (u) => {
+            callLog.usage = usageTracker.recordUsage({
+              promptTokenCount: u.inputTokens,
+              responseTokenCount: u.outputTokens,
+              totalTokenCount: u.totalTokens,
+            });
+            liveOps.updateCall(callLog.id, { usage: callLog.usage });
+          },
+          onError: (errMsg) => {
+            logVoiceDiag('telecmi', callLog.id, 'sarvam_error', { error: errMsg });
+          },
+          onClose: () => {
+            cleanupTelecmiBridge('completed');
+          },
+        });
+        if (isClosing) {
+          cleanupTelecmiBridge('completed');
+          return;
+        }
+        const spokenGreeting =
+          telecmiCallerCtx.usedCrmSpeech
+            ? telecmiCallerCtx.greeting
+            : telecmiCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
+            ? tamilOnly
+              ? `வணக்கங்க ${telecmiCallerCtx.matchedName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`
+              : `Vanakkam ${telecmiCallerCtx.matchedName}! Welcome back. This is ${agent.name}. How may I help you today?`
+            : telecmiCallerCtx.greeting.replace(/^Greet returning caller[\s\S]*?:\s*"?/i, '').replace(/"$/, '').trim() ||
+              agent.openingGreeting?.trim() ||
+              (tamilOnly
+                ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
+                : `Hello, this is ${agent.name}. How can I help you today?`);
+        if (agent.behavior?.speakFirstOnConnect && spokenGreeting) {
+          telecmiAiSpeakingUntilMs = Date.now() + 450;
+          sarvamTelecmiSession.speakGreeting(spokenGreeting);
+        }
+        return;
+      }
 
       const liveConfig: Record<string, unknown> = {
         responseModalities: [Modality.AUDIO],
@@ -6501,6 +6887,13 @@ async function startServer() {
           if (liveTakeover.isHumanControlled(callLog.id)) {
             return;
           }
+          if (sarvamTelecmiSession) {
+            const frameToSend = isTelecmiAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamTelecmiSession.sendPcm16k(frameToSend);
+            return;
+          }
           if (!liveSession) return;
           // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
           const frameToSend = isTelecmiAiPlaybackActive()
@@ -6523,6 +6916,13 @@ async function startServer() {
           telecmiRecorder.appendCallerPcm16k(pcm16k);
           liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamTelecmiSession) {
+            const frameToSend = isTelecmiAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamTelecmiSession.sendPcm16k(frameToSend);
             return;
           }
           if (!liveSession) return;
@@ -6626,6 +7026,7 @@ async function startServer() {
     const usageTracker = createLiveUsageTracker();
     const sipRecorder = createCallAudioRecorder();
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let sarvamSipSession: SarvamRealtimeSession | null = null;
     let isClosing = false;
     let currentTurnRole: 'user' | 'agent' | null = null;
     let outboundQueue: Buffer = Buffer.alloc(0);
@@ -6928,6 +7329,14 @@ async function startServer() {
       });
       void analyzeStoredCall(callLog.id);
 
+      if (sarvamSipSession) {
+        try {
+          sarvamSipSession.close();
+        } catch {
+          // ignore
+        }
+        sarvamSipSession = null;
+      }
       if (liveSession) {
         try {
           liveSession.close();
@@ -6983,7 +7392,15 @@ async function startServer() {
           sipTurnCompletePendingFlush = false;
         },
         onHandBackToAi: () => {
-          if (isClosing || !liveSession) return;
+          if (isClosing) return;
+          const handbackPrompt = isTamilOnlyAgent(agent)
+            ? 'நம்ம ஆளுங்க கஸ்டமர்கிட்ட பேசிட்டாங்க, இப்ப திரும்ப என்கிட்டயே லைன் குடுத்திருக்காங்க. வேற ஏதாவது கேக்கணுமான்னு நம்ம இயல்பான சென்னை பேச்சுத் தமிழ்ல ரொம்ப அன்பா, சின்ன வரியா கேளுங்க. புத்தகத் தமிழ் வேணாம், ஆங்கிலமும் வேணாம்.'
+            : 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.';
+          if (sarvamSipSession) {
+            sarvamSipSession.sendTextTurn(handbackPrompt, { echoAsUserTranscript: false });
+            return;
+          }
+          if (!liveSession) return;
           try {
             liveSession.sendClientContent({
               turns: [
@@ -6991,9 +7408,7 @@ async function startServer() {
                   role: 'user',
                   parts: [
                     {
-                      text: isTamilOnlyAgent(agent)
-                        ? 'நம்ம ஆளுங்க கஸ்டமர்கிட்ட பேசிட்டாங்க, இப்ப திரும்ப என்கிட்டயே லைன் குடுத்திருக்காங்க. வேற ஏதாவது கேக்கணுமான்னு நம்ம இயல்பான சென்னை பேச்சுத் தமிழ்ல ரொம்ப அன்பா, சின்ன வரியா கேளுங்க. புத்தகத் தமிழ் வேணாம், ஆங்கிலமும் வேணாம்.'
-                        : 'The human staff operator has finished assisting the caller and handed the call back to you. Politely ask if there is anything else you can help with.',
+                      text: handbackPrompt,
                     },
                   ],
                 },
@@ -7021,6 +7436,118 @@ async function startServer() {
       const sipSystemInstruction = sipCallerCtx.systemPromptAddon
         ? `${buildSystemInstruction(agent)}\n\n${sipCallerCtx.systemPromptAddon}`
         : buildSystemInstruction(agent);
+
+      if (agent.voiceEngine === 'sarvam') {
+        const tamilOnly = isTamilOnlyAgent(agent);
+        sarvamSipSession = await createSarvamRealtimeSession({
+          channel: 'sip',
+          callId: callLog.id,
+          agent,
+          systemInstruction: sipSystemInstruction,
+          tamilOnly,
+          functionDeclarations,
+          ai,
+          executeTool: async (toolName, args) => {
+            const { result, capturedLead } = await executeAgentToolWithTimeout(toolName, args, {
+              callId: callLog.id,
+              channel: 'telecmi',
+              callerPhone: direction === 'inbound' ? fromParam : didParam,
+              agentId: agent.id,
+              agentName: agent.name,
+              agentTools: agent.tools,
+              onRequestTransfer: (info) => liveTakeover.requestTransfer(callLog.id, info),
+              onCrmLookup: (crmInfo) => {
+                liveOps.updateCall(callLog.id, {
+                  crmInfo,
+                  ...(crmInfo.name ? { callerName: crmInfo.name } : {}),
+                });
+              },
+            });
+            return {
+              result,
+              compactResult: compactToolResponseForLiveModel(result),
+              capturedLead,
+            };
+          },
+          onInputTranscript: (text) => appendSipTranscript('user', text),
+          onOutputTranscript: (text) => appendSipTranscript('agent', text),
+          onAudio24k: (pcm24k) => {
+            if (liveTakeover.isHumanControlled(callLog.id)) return;
+            usageTracker.markTurnActivity();
+            liveOps.updateCall(callLog.id, { activity: 'speaking' });
+            const pcm16k = resamplePcm16(pcm24k, 24000, 16000);
+            sipRecorder.appendAgentPcm16k(pcm16k);
+            liveTakeover.forwardAgentAudio(callLog.id, pcm16k);
+            const wireAudio = pcm24kToSipFrame(pcm24k, codec);
+            outboundQueue = Buffer.concat([outboundQueue, wireAudio]);
+            sipLastOutboundAudioAtMs = Date.now();
+            sipTurnCompletePendingFlush = false;
+            sipAiSpeakingUntilMs = Date.now() + 220;
+          },
+          onTurnComplete: () => {
+            currentTurnRole = null;
+            sipTurnCompletePendingFlush = true;
+            callLog.usage = usageTracker.commitTurn();
+            liveOps.updateCall(callLog.id, {
+              activity: 'listening',
+              usage: callLog.usage,
+            });
+          },
+          onToolComplete: (_id, toolName, args, result) => {
+            callLog.transcript.push({
+              id: `tool-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              role: 'tool',
+              text: `Executed ${toolName}`,
+              timestamp: new Date().toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              }),
+              toolName,
+              toolArgs: args,
+              toolResult: result,
+            });
+            liveOps.updateCall(callLog.id, {
+              toolCallCount: callLog.transcript.filter((e) => e.role === 'tool').length,
+            });
+          },
+          onUsage: (u) => {
+            callLog.usage = usageTracker.recordUsage({
+              promptTokenCount: u.inputTokens,
+              responseTokenCount: u.outputTokens,
+              totalTokenCount: u.totalTokens,
+            });
+            liveOps.updateCall(callLog.id, { usage: callLog.usage });
+          },
+          onError: (errMsg) => {
+            logVoiceDiag('sip', callLog.id, 'sarvam_error', { error: errMsg });
+          },
+          onClose: () => {
+            cleanupSipBridge('completed');
+          },
+        });
+        if (isClosing) {
+          cleanupSipBridge('completed');
+          return;
+        }
+        const spokenGreeting =
+          sipCallerCtx.usedCrmSpeech
+            ? sipCallerCtx.greeting
+            : sipCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
+            ? tamilOnly
+              ? `வணக்கங்க ${sipCallerCtx.matchedName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`
+              : `Vanakkam ${sipCallerCtx.matchedName}! Welcome back. This is ${agent.name}. How may I help you today?`
+            : sipCallerCtx.greeting.replace(/^Greet returning caller[\s\S]*?:\s*"?/i, '').replace(/"$/, '').trim() ||
+              agent.openingGreeting?.trim() ||
+              (tamilOnly
+                ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
+                : `Hello, this is ${agent.name}. How can I help you today?`);
+        if (agent.behavior?.speakFirstOnConnect && spokenGreeting) {
+          sipAiSpeakingUntilMs = Date.now() + 450;
+          sarvamSipSession.speakGreeting(spokenGreeting);
+        }
+        return;
+      }
 
       const liveConfig: Record<string, unknown> = {
         responseModalities: [Modality.AUDIO],
@@ -7278,6 +7805,13 @@ async function startServer() {
           if (liveTakeover.isHumanControlled(callLog.id)) {
             return;
           }
+          if (sarvamSipSession) {
+            const frameToSend = isSipAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamSipSession.sendPcm16k(frameToSend);
+            return;
+          }
           if (!liveSession) return;
           // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
           const frameToSend = isSipAiPlaybackActive()
@@ -7325,6 +7859,13 @@ async function startServer() {
           sipRecorder.appendCallerPcm16k(pcm16k);
           liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamSipSession) {
+            const frameToSend = isSipAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamSipSession.sendPcm16k(frameToSend);
             return;
           }
           if (!liveSession) return;
