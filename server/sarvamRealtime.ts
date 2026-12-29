@@ -10,6 +10,7 @@ const SARVAM_LLM_MODEL = 'gemini-helium';
 const MAX_HISTORY_MESSAGES = 16;
 const MAX_TOOL_ROUNDS = 4;
 const TTS_TURN_TIMEOUT_MS = 15_000;
+const TTS_IDLE_AFTER_AUDIO_MS = 1_200;
 
 export const SARVAM_DEFAULT_SPEAKER: SarvamSpeaker = 'priya';
 
@@ -250,10 +251,12 @@ export async function createSarvamRealtimeSession(
   let latestPartialTranscript = '';
 
   let speaking = false;
+  let greetingInFlight = false;
   let turnBusy = false;
   let queuedUtterance: string | null = null;
   let ttsTurnResolve: (() => void) | null = null;
   let ttsTurnTimer: ReturnType<typeof setTimeout> | null = null;
+  let ttsIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let ttsFirstAudioLogged = false;
   let ttsTurnStartMs = 0;
 
@@ -272,9 +275,14 @@ export async function createSarvamRealtimeSession(
       clearTimeout(ttsTurnTimer);
       ttsTurnTimer = null;
     }
+    if (ttsIdleTimer) {
+      clearTimeout(ttsIdleTimer);
+      ttsIdleTimer = null;
+    }
     const resolve = ttsTurnResolve;
     ttsTurnResolve = null;
     speaking = false;
+    greetingInFlight = false;
     opts.onTurnComplete();
     if (resolve) resolve();
   };
@@ -348,11 +356,19 @@ export async function createSarvamRealtimeSession(
             const rawAudio = stripWavHeaderIfPresent(Buffer.from(msg.data.audio, 'base64'));
             const pcm24k = resamplePcm16(rawAudio, 16000, 24000);
             opts.onAudio24k(pcm24k);
+            if (ttsTurnResolve) {
+              if (ttsIdleTimer) clearTimeout(ttsIdleTimer);
+              ttsIdleTimer = setTimeout(() => {
+                log('tts_idle_complete', { idleMs: TTS_IDLE_AFTER_AUDIO_MS });
+                finishTtsTurn();
+              }, TTS_IDLE_AFTER_AUDIO_MS);
+            }
           } else if (msg.type === 'event' && msg.data?.event_type === 'final') {
             log('tts_final', { elapsedMs: ttsTurnStartMs > 0 ? Date.now() - ttsTurnStartMs : 0 });
             finishTtsTurn();
           } else if (msg.type === 'error') {
             log('tts_error', { message: msg.data?.message ?? 'TTS error' });
+            opts.onError(msg.data?.message ?? 'Sarvam TTS error');
             finishTtsTurn();
           }
         } catch {
@@ -647,8 +663,14 @@ export async function createSarvamRealtimeSession(
 
   await Promise.all([connectStt(), connectTts()]);
 
-  if (!sttReady) {
-    throw new Error('Could not establish Sarvam AI real-time speech stream (check SARVAM_API_KEY and network).');
+  if (!sttReady && !ttsReady) {
+    throw new Error('Could not establish Sarvam AI real-time speech streams (check SARVAM_API_KEY and network).');
+  }
+  if (!sttReady && ttsReady) {
+    log('stt_connect_delayed_continuing_with_tts');
+    setTimeout(() => {
+      if (!closed && !sttReady) void connectStt();
+    }, 600);
   }
 
   return {
@@ -667,11 +689,14 @@ export async function createSarvamRealtimeSession(
     speakGreeting(text: string) {
       const clean = cleanTextForSpeech(text);
       if (!clean || closed) return;
+      log('greeting_sent', { chars: clean.length, lang: ttsLanguageCode, speaker });
+      greetingInFlight = true;
       void (async () => {
         turnBusy = true;
         try {
           await speakText(clean);
         } finally {
+          greetingInFlight = false;
           turnBusy = false;
           if (!closed && queuedUtterance) {
             const next = queuedUtterance;
@@ -704,17 +729,22 @@ export async function createSarvamRealtimeSession(
       void handleCompleteUserUtterance(clean);
     },
     isSpeaking() {
-      return speaking;
+      return speaking || greetingInFlight;
     },
     close() {
       if (closed) return;
       closed = true;
       sttReady = false;
       ttsReady = false;
+      greetingInFlight = false;
       pendingPcmChunks = [];
       if (ttsTurnTimer) {
         clearTimeout(ttsTurnTimer);
         ttsTurnTimer = null;
+      }
+      if (ttsIdleTimer) {
+        clearTimeout(ttsIdleTimer);
+        ttsIdleTimer = null;
       }
       if (ttsTurnResolve) {
         const res = ttsTurnResolve;

@@ -490,6 +490,75 @@ function sendLiveRecoveryNudge(
   });
 }
 
+function sendLiveGreetingPrompt(
+  session: Awaited<ReturnType<GoogleGenAI['live']['connect']>>,
+  promptText: string
+): void {
+  session.sendClientContent({
+    turns: [
+      {
+        role: 'user',
+        parts: [{ text: promptText }],
+      },
+    ],
+    turnComplete: true,
+  });
+}
+
+function resolveSpokenGreetingText(
+  agent: VoiceAgent,
+  callerCtx: {
+    matchedName: string | null;
+    greeting: string;
+    usedCrmSpeech: boolean;
+  }
+): string {
+  const tamilOnly = isTamilOnlyAgent(agent);
+  const containsTamil = (txt: string) => /[\u0B80-\u0BFF]/.test(txt);
+  const cleanName = callerCtx.matchedName?.trim() || '';
+  const customKnown = agent.knownCallerGreeting?.trim() || '';
+  const opening = agent.openingGreeting?.trim() || '';
+
+  if (callerCtx.usedCrmSpeech && callerCtx.greeting.trim()) {
+    const crmLine = callerCtx.greeting.trim();
+    if (!tamilOnly || containsTamil(crmLine)) {
+      return crmLine;
+    }
+    // Avoid passing raw English CRM speech directly into ta-IN Sarvam TTS
+    if (cleanName) {
+      return customKnown
+        ? customKnown.replace(/\{\{\s*name\s*\}\}/gi, cleanName)
+        : `வணக்கங்க ${cleanName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`;
+    }
+  }
+
+  if (cleanName) {
+    if (customKnown) {
+      return /\{\{\s*name\s*\}\}/i.test(customKnown)
+        ? customKnown.replace(/\{\{\s*name\s*\}\}/gi, cleanName)
+        : `வணக்கங்க ${cleanName}! ${customKnown}`;
+    }
+    return tamilOnly
+      ? `வணக்கங்க ${cleanName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`
+      : `Vanakkam ${cleanName}! Welcome back. This is ${agent.name}. How may I help you today?`;
+  }
+
+  const stripped = callerCtx.greeting
+    .replace(/^Greet returning caller[\s\S]*?:\s*"?/i, '')
+    .replace(/"$/, '')
+    .trim();
+
+  if (stripped && (!tamilOnly || containsTamil(stripped))) {
+    return stripped;
+  }
+  if (opening && (!tamilOnly || containsTamil(opening))) {
+    return opening;
+  }
+  return tamilOnly
+    ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
+    : opening || `Hello, this is ${agent.name}. How can I help you today?`;
+}
+
 function extractLiveErrorMessage(errEvent: unknown): string {
   if (errEvent instanceof Error) return errEvent.message;
   if (typeof errEvent === 'object' && errEvent && 'message' in errEvent) {
@@ -934,7 +1003,7 @@ async function resolveIncomingCallerContextAsync(
   const crmResult = await executeExternalToolWebhook(
     {
       ...crmTool.webhook,
-      timeoutMs: Math.min(crmTool.webhook.timeoutMs ?? 3500, 3500),
+      timeoutMs: Math.min(crmTool.webhook.timeoutMs ?? 2000, 2000),
     },
     { mobile: mobile10 }
   );
@@ -5611,14 +5680,15 @@ async function startServer() {
               return;
             }
             const tamilOnly = isTamilOnlyAgent(agent);
-            sarvamSession = await createSarvamRealtimeSession({
-              channel: 'web',
-              callId: webCallId,
-              agent,
-              systemInstruction: buildSystemInstruction(agent),
-              tamilOnly,
-              functionDeclarations,
-              ai,
+            try {
+              sarvamSession = await createSarvamRealtimeSession({
+                channel: 'web',
+                callId: webCallId,
+                agent,
+                systemInstruction: buildSystemInstruction(agent),
+                tamilOnly,
+                functionDeclarations,
+                ai,
               executeTool: async (toolName, args) => {
                 const { result, capturedLead } = await executeAgentToolWithTimeout(
                   toolName,
@@ -5728,6 +5798,12 @@ async function startServer() {
                 }
               },
             });
+            } catch (sarvamErr) {
+              const errMsg = sarvamErr instanceof Error ? sarvamErr.message : String(sarvamErr);
+              logVoiceDiag('web', webCallId, 'sarvam_connect_error', { error: errMsg });
+              sendToClient({ type: 'error', message: errMsg });
+              return;
+            }
 
             if (isClosing) {
               closeLiveSession();
@@ -5757,8 +5833,15 @@ async function startServer() {
             const greetingToSpeak =
               webCallMode === 'outbound' && agent.outboundGreeting?.trim()
                 ? agent.outboundGreeting.trim()
-                : agent.openingGreeting?.trim();
+                : agent.openingGreeting?.trim() ||
+                  (tamilOnly
+                    ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
+                    : `Hello, this is ${agent.name}. How can I help you today?`);
             if (agent.behavior?.speakFirstOnConnect && greetingToSpeak) {
+              logVoiceDiag('web', webCallId, 'greeting_sent', {
+                engine: 'sarvam',
+                chars: greetingToSpeak.length,
+              });
               sarvamSession.speakGreeting(greetingToSpeak);
             }
             return;
@@ -6065,15 +6148,21 @@ async function startServer() {
           const greetingToSpeak =
             webCallMode === 'outbound' && agent.outboundGreeting?.trim()
               ? agent.outboundGreeting.trim()
-              : agent.openingGreeting?.trim();
+              : agent.openingGreeting?.trim() ||
+                (isTamilOnlyAgent(agent)
+                  ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
+                  : `Hello, this is ${agent.name}. How can I help you today?`);
 
           if (agent.behavior?.speakFirstOnConnect && greetingToSpeak) {
             const webGreetingPrompt = isTamilOnlyAgent(agent)
-              ? `The ${webCallMode} voice call has just connected. Greet the caller warmly right now in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${greetingToSpeak}"`
-              : `The ${webCallMode} voice call has just connected. Greet the caller warmly right now by saying: "${greetingToSpeak}"`;
-            liveSession.sendRealtimeInput({
-              text: webGreetingPrompt,
+              ? `The ${webCallMode} voice call has just connected. Speak this opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting) in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${greetingToSpeak}"`
+              : `The ${webCallMode} voice call has just connected. Speak this opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting): "${greetingToSpeak}"`;
+            armWebWatchdog();
+            logVoiceDiag('web', webCallId, 'greeting_sent', {
+              engine: 'gemini-live',
+              chars: greetingToSpeak.length,
             });
+            sendLiveGreetingPrompt(liveSession, webGreetingPrompt);
           }
           return;
         }
@@ -6499,9 +6588,7 @@ async function startServer() {
           }
           if (!liveSession) return;
           try {
-            liveSession.sendRealtimeInput({
-              text: handbackPrompt,
-            });
+            sendLiveGreetingPrompt(liveSession, handbackPrompt);
           } catch {
             // ignore
           }
@@ -6619,20 +6706,13 @@ async function startServer() {
           cleanupTelecmiBridge('completed');
           return;
         }
-        const spokenGreeting =
-          telecmiCallerCtx.usedCrmSpeech
-            ? telecmiCallerCtx.greeting
-            : telecmiCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
-            ? tamilOnly
-              ? `வணக்கங்க ${telecmiCallerCtx.matchedName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`
-              : `Vanakkam ${telecmiCallerCtx.matchedName}! Welcome back. This is ${agent.name}. How may I help you today?`
-            : telecmiCallerCtx.greeting.replace(/^Greet returning caller[\s\S]*?:\s*"?/i, '').replace(/"$/, '').trim() ||
-              agent.openingGreeting?.trim() ||
-              (tamilOnly
-                ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
-                : `Hello, this is ${agent.name}. How can I help you today?`);
+        const spokenGreeting = resolveSpokenGreetingText(agent, telecmiCallerCtx);
         if (agent.behavior?.speakFirstOnConnect && spokenGreeting) {
-          telecmiAiSpeakingUntilMs = Date.now() + 450;
+          telecmiAiSpeakingUntilMs = Date.now() + 1500;
+          logVoiceDiag('telecmi', callLog.id, 'greeting_sent', {
+            engine: 'sarvam',
+            chars: spokenGreeting.length,
+          });
           sarvamTelecmiSession.speakGreeting(spokenGreeting);
         }
         return;
@@ -6851,22 +6931,25 @@ async function startServer() {
       const telecmiGreeting = telecmiCallerCtx.greeting;
 
       if (agent.behavior?.speakFirstOnConnect && telecmiGreeting) {
-        // Shield the opening greeting from pickup line noise/echo while it starts playing
-        telecmiAiSpeakingUntilMs = Date.now() + 450;
+        // Shield the opening greeting from pickup line noise/ringback tail while it starts generating & playing
+        telecmiAiSpeakingUntilMs = Date.now() + 1500;
         const tamilOnly = isTamilOnlyAgent(agent);
         const greetingPrompt =
           telecmiCallerCtx.usedCrmSpeech
             ? tamilOnly
-              ? `The ${direction} phone call just connected. Greet the caller right now naturally in STRICT TAMIL ONLY (translate the message below accurately into natural polite Tamil and speak zero English words): "${telecmiGreeting}"`
-              : `The ${direction} phone call just connected. Greet the caller right now naturally by saying: "${telecmiGreeting}"`
+              ? `The ${direction} phone call just connected. Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting) in STRICT TAMIL ONLY (translate the message below accurately into natural polite Tamil and speak zero English words): "${telecmiGreeting}"`
+              : `The ${direction} phone call just connected. Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting): "${telecmiGreeting}"`
             : telecmiCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
-            ? `The ${direction} phone call just connected. ${telecmiGreeting}`
+            ? `The ${direction} phone call just connected. Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting). ${telecmiGreeting}`
             : tamilOnly
-            ? `The ${direction} phone call just connected. Greet the caller right now naturally in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${telecmiGreeting}"`
-            : `The ${direction} phone call just connected. Greet the caller right now by saying: "${telecmiGreeting}"`;
-        liveSession.sendRealtimeInput({
-          text: greetingPrompt,
+            ? `The ${direction} phone call just connected. Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting) in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${telecmiGreeting}"`
+            : `The ${direction} phone call just connected. Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting): "${telecmiGreeting}"`;
+        armTelecmiWatchdog();
+        logVoiceDiag('telecmi', callLog.id, 'greeting_sent', {
+          engine: 'gemini-live',
+          chars: telecmiGreeting.length,
         });
+        sendLiveGreetingPrompt(liveSession, greetingPrompt);
       }
     } catch (err) {
       console.error('Failed to open Gemini Live session for TeleCMI call:', err);
@@ -7004,6 +7087,8 @@ async function startServer() {
         ? 'smartflo'
         : 'raw';
     let providerStreamSid: string = callIdParam;
+    let providerStreamReady: boolean =
+      indianProvider !== 'exotel' && indianProvider !== 'smartflo';
     let outboundSeq = 0;
 
     if (indianProvider !== 'raw') {
@@ -7253,6 +7338,7 @@ async function startServer() {
 
     const paceTimer = setInterval(() => {
       if (isClosing || sipWs.readyState !== WebSocket.OPEN) return;
+      if (!providerStreamReady && Date.now() - startedAtMs < 5000) return;
       if (outboundQueue.length >= frameBytes) {
         const chunk = outboundQueue.subarray(0, frameBytes);
         outboundQueue = outboundQueue.subarray(frameBytes);
@@ -7530,20 +7616,13 @@ async function startServer() {
           cleanupSipBridge('completed');
           return;
         }
-        const spokenGreeting =
-          sipCallerCtx.usedCrmSpeech
-            ? sipCallerCtx.greeting
-            : sipCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
-            ? tamilOnly
-              ? `வணக்கங்க ${sipCallerCtx.matchedName}! மறுபடியும் கூப்பிட்டதுக்கு ரொம்ப நன்றிங்க. நான் ${agent.name} பேசுறேன், சொல்லுங்க என்ன பாக்கணும்?`
-              : `Vanakkam ${sipCallerCtx.matchedName}! Welcome back. This is ${agent.name}. How may I help you today?`
-            : sipCallerCtx.greeting.replace(/^Greet returning caller[\s\S]*?:\s*"?/i, '').replace(/"$/, '').trim() ||
-              agent.openingGreeting?.trim() ||
-              (tamilOnly
-                ? `வணக்கங்க! நான் ${agent.name} பேசுறேன். சொல்லுங்க, என்ன உதவி வேணும்?`
-                : `Hello, this is ${agent.name}. How can I help you today?`);
+        const spokenGreeting = resolveSpokenGreetingText(agent, sipCallerCtx);
         if (agent.behavior?.speakFirstOnConnect && spokenGreeting) {
-          sipAiSpeakingUntilMs = Date.now() + 450;
+          sipAiSpeakingUntilMs = Date.now() + 1500;
+          logVoiceDiag('sip', callLog.id, 'greeting_sent', {
+            engine: 'sarvam',
+            chars: spokenGreeting.length,
+          });
           sarvamSipSession.speakGreeting(spokenGreeting);
         }
         return;
@@ -7751,8 +7830,8 @@ async function startServer() {
       });
 
       if (agent.behavior?.speakFirstOnConnect) {
-        // Shield the opening greeting from pickup line noise/echo while it starts playing
-        sipAiSpeakingUntilMs = Date.now() + 450;
+        // Shield the opening greeting from pickup line noise/ringback tail while it starts generating & playing
+        sipAiSpeakingUntilMs = Date.now() + 1500;
         const tamilOnly = isTamilOnlyAgent(agent);
         const chosenGreeting =
           sipCallerCtx.greeting ||
@@ -7762,26 +7841,19 @@ async function startServer() {
         const sipGreetingPrompt =
           sipCallerCtx.usedCrmSpeech
             ? tamilOnly
-              ? `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting right now naturally in STRICT TAMIL ONLY (translate the message below accurately into natural polite Tamil and speak zero English words): "${chosenGreeting}"`
-              : `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting right now naturally: "${chosenGreeting}"`
+              ? `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting) in STRICT TAMIL ONLY (translate the message below accurately into natural polite Tamil and speak zero English words): "${chosenGreeting}"`
+              : `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting): "${chosenGreeting}"`
             : sipCallerCtx.matchedName && !agent.knownCallerGreeting?.trim()
-            ? `The SIP Trunk phone call is now connected (${direction}). ${chosenGreeting}`
+            ? `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting). ${chosenGreeting}`
             : tamilOnly
-            ? `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting right now naturally in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${chosenGreeting}"`
-            : `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting right now naturally: "${chosenGreeting}"`;
-        liveSession.sendClientContent({
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: sipGreetingPrompt,
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
+            ? `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting) in STRICT TAMIL ONLY (if the text below contains English, translate it accurately into natural polite Tamil and speak zero English words): "${chosenGreeting}"`
+            : `The SIP Trunk phone call is now connected (${direction}). Speak your opening greeting aloud IMMEDIATELY FIRST (do NOT call any tools before finishing this greeting): "${chosenGreeting}"`;
+        armSipWatchdog();
+        logVoiceDiag('sip', callLog.id, 'greeting_sent', {
+          engine: 'gemini-live',
+          chars: chosenGreeting.length,
         });
+        sendLiveGreetingPrompt(liveSession, sipGreetingPrompt);
       }
     } catch (err) {
       console.error('Failed to connect Gemini Live for SIP Trunk call:', err);
@@ -7845,6 +7917,7 @@ async function startServer() {
             parsed.start?.streamSid ||
             parsed.start?.streamId;
           if (sid) providerStreamSid = sid;
+          providerStreamReady = true;
           return;
         }
         if (parsed.event === 'stop') {
