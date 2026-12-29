@@ -37,6 +37,7 @@ import type {
   VoiceName,
 } from './src/types/agent';
 import {
+  createPcm16kNoiseGate,
   createSarvamRealtimeSession,
   isSarvamConfigured,
   normalizeSarvamLanguage,
@@ -248,12 +249,12 @@ function buildLiveRealtimeInputConfig() {
   return {
     activityHandling: ActivityHandling.NO_INTERRUPTION,
     automaticActivityDetection: {
-      // Gemini Live defaults to HIGH; LOW misses end-of-speech on noisy phone lines and causes long dead silence.
-      // NO_INTERRUPTION + continuous silence echo-gating keeps AI replies uninterrupted while staying snappy.
-      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+      // Lower start sensitivity ignores background static/bumps/fans while natural 850ms
+      // silence avoids cutting callers off mid-sentence or mid-phone-number.
+      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
       endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-      prefixPaddingMs: 200,
-      silenceDurationMs: 500,
+      prefixPaddingMs: 300,
+      silenceDurationMs: 850,
     },
   };
 }
@@ -1214,7 +1215,7 @@ function isPcm16kSpeechEnergy(pcm16k: Buffer): boolean {
     count += 1;
   }
   if (count === 0) return false;
-  return Math.sqrt(sumSq / count) > 550;
+  return Math.sqrt(sumSq / count) > 850;
 }
 
 function buildFunctionDeclarations(
@@ -5669,6 +5670,7 @@ async function startServer() {
     let webEndCallFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let webLastCallerActivityAtMs = Date.now();
     let webIdleTimeoutTriggered = false;
+    const webNoiseGate = createPcm16kNoiseGate();
     const scheduleWebAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
       if (isClosing || webEndCallRequested) return;
       webEndCallRequested = true;
@@ -6456,9 +6458,13 @@ async function startServer() {
           if (sessionPromise) {
             const active = await sessionPromise;
             if (!isClosing) {
+              const gated = webNoiseGate.process(pcmBuf);
+              if (gated.isSpeech) {
+                webLastCallerActivityAtMs = Date.now();
+              }
               active.sendRealtimeInput({
                 audio: {
-                  data: msg.data,
+                  data: gated.buffer.toString('base64'),
                   mimeType: 'audio/pcm;rate=16000',
                 },
               });
@@ -6637,6 +6643,7 @@ async function startServer() {
     let telecmiEndCallOnTurnComplete: (() => void) | null = null;
     let telecmiLastCallerActivityAtMs = Date.now();
     let telecmiIdleTimeoutTriggered = false;
+    const telecmiNoiseGate = createPcm16kNoiseGate();
     const scheduleTelecmiAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
       if (isClosing || telecmiEndCallRequested) return;
       telecmiEndCallRequested = true;
@@ -6923,7 +6930,7 @@ async function startServer() {
           // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
           const frameToSend = isTelecmiAiPlaybackActive()
             ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
+            : telecmiNoiseGate.process(pcm16k).buffer;
           liveSession.sendRealtimeInput({
             audio: {
               data: frameToSend.toString('base64'),
@@ -6953,7 +6960,7 @@ async function startServer() {
           if (!liveSession) return;
           const frameToSend = isTelecmiAiPlaybackActive()
             ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
+            : telecmiNoiseGate.process(pcm16k).buffer;
           liveSession.sendRealtimeInput({
             audio: {
               data: frameToSend.toString('base64'),
@@ -7541,6 +7548,7 @@ async function startServer() {
     let sipEndCallOnTurnComplete: (() => void) | null = null;
     let sipLastCallerActivityAtMs = Date.now();
     let sipIdleTimeoutTriggered = false;
+    const sipNoiseGate = createPcm16kNoiseGate();
     const scheduleSipAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
       if (isClosing || sipEndCallRequested) return;
       sipEndCallRequested = true;
@@ -7945,7 +7953,7 @@ async function startServer() {
           // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
           const frameToSend = isSipAiPlaybackActive()
             ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
+            : sipNoiseGate.process(pcm16k).buffer;
           liveSession.sendRealtimeInput({
             audio: {
               data: frameToSend.toString('base64'),
@@ -8001,7 +8009,7 @@ async function startServer() {
           if (!liveSession) return;
           const frameToSend = isSipAiPlaybackActive()
             ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
+            : sipNoiseGate.process(pcm16k).buffer;
           liveSession.sendRealtimeInput({
             audio: {
               data: frameToSend.toString('base64'),

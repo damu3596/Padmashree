@@ -12,15 +12,213 @@ const MAX_TOOL_ROUNDS = 4;
 const LLM_ROUND_TIMEOUT_MS = 10_000;
 const TTS_TURN_TIMEOUT_MS = 15_000;
 const TTS_IDLE_AFTER_AUDIO_MS = 700;
-const STT_SILENCE_DURATION_MS = '450';
-const STT_MIN_SPEECH_DURATION_MS = '200';
-const STT_PREFIX_PADDING_MS = '200';
-const STT_SPEECH_END_FALLBACK_MS = 400;
+const STT_VAD_THRESHOLD = '0.65';
+const STT_SILENCE_DURATION_MS = '850';
+const STT_MIN_SPEECH_DURATION_MS = '400';
+const STT_PREFIX_PADDING_MS = '300';
+const STT_SPEECH_END_FALLBACK_MS = 750;
 const TTS_MIN_BUFFER_SIZE = 30;
 const TTS_MAX_CHUNK_LENGTH = 120;
 
 const HOLDING_PHRASE_REGEX =
-  /கொஞ்சம்\s*இருங்க|ஒரு\s*(நிமிஷம்|நொடி)|இருங்க\s*(பாக்கு|பார்க்க|செக்|சொல்)|பாத்?து(ட்டு)?\s*(சொல்றேன்|சொல்லுறேன்|தரேன்)|செக்\s*பண்(ண|ற|ணிட்டு)|பார்த்துச்?\s*சொல்|உடனே\s*(பாத்து|செக்)|one\s*moment|hold\s*on|let\s*me\s*check|checking\s*(now|that|the)|please\s*wait|just\s*a\s*(sec|second|moment)/i;
+  /கொஞ்சம்\s*இருங்க|ஒரு\s*(நிமிஷம்|நொடி)|இருங்க\s*(பாக்கு|பார்க்க|செக்|சொல்)|பாத்?து(ட்டு)?\s*(உங்களுக்கு\s*)?(சொல்றேன்|சொல்லுறேன்|தரேன்)|சரிபார்த்து(ட்டு)?\s*(உங்களுக்கு\s*)?(சொல்றேன்|சொல்லுறேன்)|செக்\s*பண்(ண|ற|ணிட்டு)|பார்த்துச்?\s*சொல்|உடனே\s*(பாத்து|பார்த்து|செக்)|one\s*moment|hold\s*on|let\s*me\s*check|checking\s*(now|that|the)|please\s*wait|just\s*a\s*(sec|second|moment)/i;
+
+const NON_SPEECH_TAG_REGEX =
+  /[\[\(<]\s*(?:noise|music|silence|static|cough|coughing|breath|breathing|sigh|applause|laughter|laugh|inaudible|unintelligible|blank_audio|background(?:\s+noise)?|snort|sneeze|throat\s*clearing|crosstalk|beep|ringing)\s*[\]\)>]/gi;
+
+const STANDALONE_FILLER_REGEX =
+  /^(?:ம்+|உம்+|அம்+|uh+|um+|ah+|hm+|hmm+|er+|mm+)$/iu;
+
+export interface Pcm16kNoiseGateResult {
+  buffer: Buffer;
+  isSpeech: boolean;
+  rms: number;
+  durationMs: number;
+}
+
+export interface Pcm16kNoiseGate {
+  process: (pcm16k: Buffer) => Pcm16kNoiseGateResult;
+  reset: () => void;
+}
+
+/**
+ * Lightweight zero-allocation-friendly telephony noise suppressor for 16 kHz PCM16:
+ * 1) 2-stage 140 Hz high-pass filter cuts 50/60 Hz hum, fan/AC rumble, and mic thumps
+ *    while preserving >85% of human vocal frequencies.
+ * 2) Adaptive RMS noise gate with 20 ms sub-frames, dual-threshold onset (instant on
+ *    strong speech, 2-frame confirm on soft onset), and 320 ms hangover so trailing
+ *    syllables and phone-number digits are never clipped.
+ * Always returns a Buffer of the exact same byte length (replacing rejected noise
+ * frames with digital silence) so downstream STT/Live VAD clocks stay continuous.
+ */
+export function createPcm16kNoiseGate(): Pcm16kNoiseGate {
+  const SAMPLE_RATE = 16000;
+  const SUB_FRAME_SAMPLES = 320; // 20 ms
+  const SUB_FRAME_MS = 20;
+  const HANGOVER_MS = 320;
+  const BASE_OPEN_RMS = 460;
+  const BASE_INSTANT_OPEN_RMS = 700;
+  const BASE_CLOSE_RMS = 300;
+  const MIN_FLOOR_RMS = 120;
+  const MAX_FLOOR_RMS = 750;
+  // Cascaded 1st-order HPF at ~140 Hz (16 kHz sample rate): RC/(RC+dt)
+  const rc = 1 / (2 * Math.PI * 140);
+  const dt = 1 / SAMPLE_RATE;
+  const alpha = rc / (rc + dt);
+
+  let hp1PrevX = 0;
+  let hp1PrevY = 0;
+  let hp2PrevX = 0;
+  let hp2PrevY = 0;
+  let noiseFloorRms = 180;
+  let hangoverMs = 0;
+  let pendingLoudFrames = 0;
+  let gateOpen = false;
+
+  const processWindow = (
+    src: Buffer,
+    out: Buffer,
+    byteStart: number,
+    sampleCount: number,
+    windowMs: number
+  ): { isSpeech: boolean; rms: number } => {
+    let sumSq = 0;
+    let allZero = true;
+    for (let i = 0; i < sampleCount; i++) {
+      const x = src.readInt16LE(byteStart + i * 2);
+      if (x !== 0) allZero = false;
+      const y1 = alpha * (hp1PrevY + x - hp1PrevX);
+      hp1PrevX = x;
+      hp1PrevY = y1;
+      const y2 = alpha * (hp2PrevY + y1 - hp2PrevX);
+      hp2PrevX = y1;
+      hp2PrevY = y2;
+      const clamped = y2 > 32767 ? 32767 : y2 < -32768 ? -32768 : Math.round(y2);
+      out.writeInt16LE(clamped, byteStart + i * 2);
+      sumSq += clamped * clamped;
+    }
+
+    if (allZero) {
+      pendingLoudFrames = 0;
+      hangoverMs = Math.max(0, hangoverMs - windowMs);
+      if (hangoverMs === 0) gateOpen = false;
+      return { isSpeech: false, rms: 0 };
+    }
+
+    const rms = Math.sqrt(sumSq / Math.max(1, sampleCount));
+    const openThreshold = Math.max(BASE_OPEN_RMS, noiseFloorRms * 2.8);
+    const instantOpenThreshold = Math.max(BASE_INSTANT_OPEN_RMS, noiseFloorRms * 3.6);
+    const closeThreshold = Math.max(BASE_CLOSE_RMS, noiseFloorRms * 2.0);
+
+    let pass = false;
+    if (rms >= instantOpenThreshold) {
+      gateOpen = true;
+      hangoverMs = HANGOVER_MS;
+      pendingLoudFrames = 2;
+      pass = true;
+    } else if (rms >= openThreshold) {
+      pendingLoudFrames += 1;
+      if (gateOpen || pendingLoudFrames >= 2) {
+        gateOpen = true;
+        hangoverMs = HANGOVER_MS;
+        pass = true;
+      }
+    } else if (gateOpen && rms >= closeThreshold) {
+      hangoverMs = HANGOVER_MS;
+      pendingLoudFrames = 2;
+      pass = true;
+    } else if (gateOpen && hangoverMs > 0) {
+      hangoverMs = Math.max(0, hangoverMs - windowMs);
+      pendingLoudFrames = 0;
+      pass = true;
+      if (hangoverMs === 0) {
+        gateOpen = false;
+      }
+    } else {
+      gateOpen = false;
+      pendingLoudFrames = 0;
+      pass = false;
+      if (rms < noiseFloorRms) {
+        noiseFloorRms = Math.max(MIN_FLOOR_RMS, noiseFloorRms * 0.85 + rms * 0.15);
+      } else {
+        noiseFloorRms = Math.min(MAX_FLOOR_RMS, noiseFloorRms * 0.985 + rms * 0.015);
+      }
+    }
+
+    if (!pass) {
+      out.fill(0, byteStart, byteStart + sampleCount * 2);
+    }
+
+    return { isSpeech: pass && rms >= closeThreshold, rms };
+  };
+
+  return {
+    process(pcm16k: Buffer): Pcm16kNoiseGateResult {
+      const alignedLen = pcm16k.length - (pcm16k.length % 2);
+      if (alignedLen < 2) {
+        return { buffer: Buffer.alloc(pcm16k.length), isSpeech: false, rms: 0, durationMs: 0 };
+      }
+      const out = Buffer.allocUnsafe(pcm16k.length);
+      if (pcm16k.length > alignedLen) out[alignedLen] = 0;
+
+      const totalSamples = alignedLen / 2;
+      let anySpeech = false;
+      let maxRms = 0;
+      let sampleOffset = 0;
+      while (sampleOffset < totalSamples) {
+        const count = Math.min(SUB_FRAME_SAMPLES, totalSamples - sampleOffset);
+        const windowMs = (count / SAMPLE_RATE) * 1000 || SUB_FRAME_MS;
+        const res = processWindow(pcm16k, out, sampleOffset * 2, count, windowMs);
+        if (res.isSpeech) anySpeech = true;
+        if (res.rms > maxRms) maxRms = res.rms;
+        sampleOffset += count;
+      }
+
+      return {
+        buffer: out,
+        isSpeech: anySpeech,
+        rms: Math.round(maxRms),
+        durationMs: (totalSamples / SAMPLE_RATE) * 1000,
+      };
+    },
+    reset() {
+      hp1PrevX = 0;
+      hp1PrevY = 0;
+      hp2PrevX = 0;
+      hp2PrevY = 0;
+      noiseFloorRms = 180;
+      hangoverMs = 0;
+      pendingLoudFrames = 0;
+      gateOpen = false;
+    },
+  };
+}
+
+function sanitizeAndValidateUtterance(rawText: string, speechMs: number): string | null {
+  const cleaned = rawText
+    .replace(NON_SPEECH_TAG_REGEX, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+
+  // Strip outer punctuation/symbols for content checks while preserving original punctuation for LLM
+  const content = cleaned.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').trim();
+  if (!content) return null;
+
+  const alphaNumMatches = content.match(/[\p{L}\p{N}]/gu) ?? [];
+  const hasDigit = /\p{N}/u.test(content);
+
+  // Drop lone non-digit stray letters or punctuation hallucinated from coughs/static
+  if (alphaNumMatches.length === 0) return null;
+  if (!hasDigit && alphaNumMatches.length < 2) return null;
+  if (STANDALONE_FILLER_REGEX.test(content)) return null;
+
+  // Drop very short transcripts that arrived without sustained speech energy
+  if (alphaNumMatches.length < 4 && speechMs > 0 && speechMs < 140 && !hasDigit) {
+    return null;
+  }
+  return cleaned;
+}
 
 export const SARVAM_DEFAULT_SPEAKER: SarvamSpeaker = 'priya';
 
@@ -275,6 +473,8 @@ export async function createSarvamRealtimeSession(
   let ttsStreamEnded = true;
   let ttsGotAudioInTurn = false;
   let activeTurnStartMs = 0;
+  let utteranceSpeechMs = 0;
+  const noiseGate = createPcm16kNoiseGate();
 
   const history: ConversationMessage[] = [];
   const pushHistory = (role: 'user' | 'assistant', text: string) => {
@@ -744,6 +944,7 @@ export async function createSarvamRealtimeSession(
         sample_rate: '16000',
         endpointing: 'vad',
         stream_type: 'fast',
+        threshold: STT_VAD_THRESHOLD,
         silence_duration_ms: STT_SILENCE_DURATION_MS,
         min_speech_duration_ms: STT_MIN_SPEECH_DURATION_MS,
         prefix_padding_ms: STT_PREFIX_PADDING_MS,
@@ -778,6 +979,8 @@ export async function createSarvamRealtimeSession(
           model: SARVAM_STT_MODEL,
           lang: languageCode,
           streamType: 'fast',
+          threshold: STT_VAD_THRESHOLD,
+          minSpeechMs: STT_MIN_SPEECH_DURATION_MS,
           silenceMs: STT_SILENCE_DURATION_MS,
         });
         for (const chunk of pendingPcmChunks) {
@@ -812,13 +1015,27 @@ export async function createSarvamRealtimeSession(
             latestPartialTranscript = transcriptText;
           } else if (eventName === 'transcript.final') {
             clearSpeechEndFallback();
-            const finalUtterance = transcriptText || latestPartialTranscript;
+            const rawFinal = transcriptText || latestPartialTranscript;
             latestPartialTranscript = '';
             const sttWaitMs = lastVadEndAtMs > 0 ? Date.now() - lastVadEndAtMs : undefined;
             lastVadEndAtMs = 0;
-            if (finalUtterance) {
-              log('stt_final', { chars: finalUtterance.length, sttWaitMs });
-              void handleCompleteUserUtterance(finalUtterance);
+            const speechMs = utteranceSpeechMs;
+            utteranceSpeechMs = 0;
+            if (rawFinal) {
+              const cleanedUtterance = sanitizeAndValidateUtterance(rawFinal, speechMs);
+              if (!cleanedUtterance) {
+                log('stt_noise_ignored', {
+                  raw: rawFinal.slice(0, 40),
+                  speechMs: Math.round(speechMs),
+                });
+              } else {
+                log('stt_final', {
+                  chars: cleanedUtterance.length,
+                  sttWaitMs,
+                  speechMs: Math.round(speechMs),
+                });
+                void handleCompleteUserUtterance(cleanedUtterance);
+              }
             }
           } else if (eventName === 'vad.speech_end') {
             lastVadEndAtMs = Date.now();
@@ -827,14 +1044,25 @@ export async function createSarvamRealtimeSession(
               speechEndFallbackTimer = setTimeout(() => {
                 speechEndFallbackTimer = null;
                 if (closed || !latestPartialTranscript) return;
-                const fallbackUtterance = latestPartialTranscript;
+                const rawFallback = latestPartialTranscript;
                 latestPartialTranscript = '';
                 lastVadEndAtMs = 0;
+                const speechMs = utteranceSpeechMs;
+                utteranceSpeechMs = 0;
+                const cleanedFallback = sanitizeAndValidateUtterance(rawFallback, speechMs);
+                if (!cleanedFallback) {
+                  log('stt_noise_partial_ignored', {
+                    raw: rawFallback.slice(0, 40),
+                    speechMs: Math.round(speechMs),
+                  });
+                  return;
+                }
                 log('stt_partial_flushed_after_vad_end', {
-                  chars: fallbackUtterance.length,
+                  chars: cleanedFallback.length,
                   waitMs: STT_SPEECH_END_FALLBACK_MS,
+                  speechMs: Math.round(speechMs),
                 });
-                void handleCompleteUserUtterance(fallbackUtterance);
+                void handleCompleteUserUtterance(cleanedFallback);
               }, STT_SPEECH_END_FALLBACK_MS);
             }
           } else if (msg.code && msg.message) {
@@ -889,14 +1117,18 @@ export async function createSarvamRealtimeSession(
   return {
     sendPcm16k(pcm16k: Buffer) {
       if (closed || pcm16k.length === 0) return;
+      const gated = noiseGate.process(pcm16k);
+      if (gated.isSpeech) {
+        utteranceSpeechMs = Math.min(10_000, utteranceSpeechMs + gated.durationMs);
+      }
       if (sttWs && sttWs.readyState === WebSocket.OPEN && sttReady) {
         try {
-          sttWs.send(pcm16k, { binary: true });
+          sttWs.send(gated.buffer, { binary: true });
         } catch {
           // ignore send errors on closing socket
         }
       } else if (pendingPcmChunks.length < 40) {
-        pendingPcmChunks.push(pcm16k);
+        pendingPcmChunks.push(gated.buffer);
       }
     },
     speakGreeting(text: string) {
