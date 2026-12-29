@@ -641,6 +641,18 @@ function buildSystemInstruction(agent: VoiceAgent): string {
       'If a caller asks whether you know their name/saved record or reads out their phone number, immediately call lookupCustomerLead with that phone number or name BEFORE asking them to repeat their name.'
     );
   }
+  if (agent.behavior?.autoEndCall) {
+    const closingLine = agent.closingGreeting?.trim();
+    if (closingLine) {
+      rules.push(
+        `When the conversation is completely finished (the caller says goodbye/thanks/ok bye, confirms they need nothing else, or their request is fully wrapped up), speak your warm closing message ("${closingLine}"${tamilOnly ? ' — in natural polite Tamil only' : ''}) and call end_call so the call hangs up automatically right after your audio finishes. NEVER call end_call while the caller still has unanswered questions.`
+      );
+    } else {
+      rules.push(
+        `When the conversation is completely finished (the caller says goodbye/thanks/ok bye, confirms they need nothing else, or their request is fully wrapped up), speak a short warm closing goodbye${tamilOnly ? ' in natural polite Tamil only' : ''} and call end_call so the call hangs up automatically right after your audio finishes. NEVER call end_call while the caller still has unanswered questions.`
+      );
+    }
+  }
   sections.push(`Voice Delivery Guidelines:\n- ${rules.join('\n- ')}`);
 
   if (agent.knowledgeNotes?.trim()) {
@@ -1121,10 +1133,95 @@ async function resolveIncomingCallerContextAsync(
   };
 }
 
+function clampEndCallDelayMs(agent: VoiceAgent): number {
+  const raw = Number(agent.behavior?.endCallDelaySeconds ?? 1.5);
+  const clampedSec = Number.isFinite(raw) ? Math.max(0.5, Math.min(5, raw)) : 1.5;
+  return Math.round(clampedSec * 1000);
+}
+
+function resolveIdleTimeoutMs(agent: VoiceAgent): number {
+  const raw = Number(agent.behavior?.idleTimeoutSeconds ?? 0);
+  if (!Number.isFinite(raw) || raw < 10) return 0;
+  return Math.round(Math.min(120, raw) * 1000);
+}
+
+function resolveClosingGreetingText(agent: VoiceAgent): string {
+  const custom = agent.closingGreeting?.trim();
+  if (custom) return custom;
+  return isTamilOnlyAgent(agent)
+    ? 'சரிங்க, வேற உதவி வேணும்னா எப்ப வேணாலும் கூப்பிடுங்க. ரொம்ப நன்றிங்க, இனிய நாள்!'
+    : `Thank you for calling. Please reach out anytime if you need help. Have a great day!`;
+}
+
+function normalizeMatchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const CALLER_GOODBYE_REGEX =
+  /(^|\s)(பாய்|பை|போதும்|அது\s*போதும்|அவ்வளவுதான்|அவ்ளோதான்|வேற\s*(ஒன்னும்|ஒன்றும்|எதுவும்)\s*இல்ல|மட்டும்\s*போதும்|bye|goodbye|ok\s*bye|that'?s\s*all|nothing\s*else|no\s*thanks|done|hang\s*up)(\s|$)/iu;
+
+const AGENT_CLOSING_REGEX =
+  /இனிய\s*நாள்|மறுபடியும்\s*கூப்பிடுங்க|எப்ப\s*வேணாலும்\s*கூப்பிடுங்க|வரேங்க|வணக்கம்\s*நன்றி|have\s*a\s*(great|good|nice|wonderful)\s*day|thank\s*you\s*for\s*calling|goodbye|take\s*care/iu;
+
+function shouldTriggerAutoHangupFromReply(
+  agent: VoiceAgent,
+  lastUserText: string,
+  agentReplyText: string
+): boolean {
+  if (!agent.behavior?.autoEndCall) return false;
+  const replyNorm = normalizeMatchText(agentReplyText);
+  if (!replyNorm) return false;
+
+  // 1. Exact or high-overlap match with the user's configured Closing Greeting
+  const customClosing = agent.closingGreeting?.trim();
+  if (customClosing) {
+    const targetNorm = normalizeMatchText(customClosing);
+    if (targetNorm.length >= 6) {
+      if (replyNorm.includes(targetNorm) || targetNorm.includes(replyNorm)) {
+        return true;
+      }
+      const targetWords = targetNorm.split(' ').filter((w) => w.length >= 2);
+      if (targetWords.length >= 2) {
+        const hits = targetWords.filter((w) => replyNorm.includes(w)).length;
+        if (hits / targetWords.length >= 0.7) return true;
+      }
+    }
+  }
+
+  // 2. Caller explicitly wrapped up AND agent spoke a clear closing farewell
+  if (
+    lastUserText &&
+    CALLER_GOODBYE_REGEX.test(normalizeMatchText(lastUserText)) &&
+    AGENT_CLOSING_REGEX.test(replyNorm)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isPcm16kSpeechEnergy(pcm16k: Buffer): boolean {
+  if (pcm16k.length < 32) return false;
+  let sumSq = 0;
+  let count = 0;
+  for (let i = 0; i + 1 < pcm16k.length; i += 32) {
+    const s = pcm16k.readInt16LE(i);
+    sumSq += s * s;
+    count += 1;
+  }
+  if (count === 0) return false;
+  return Math.sqrt(sumSq / count) > 550;
+}
+
 function buildFunctionDeclarations(
   tools: AgentTool[],
   isExtendedThinking: boolean,
-  agentId?: string
+  agentId?: string,
+  includeEndCall = false
 ): FunctionDeclaration[] {
   const declarations = tools
     .filter((t) => t.enabled && t.name.trim().length > 0)
@@ -1214,6 +1311,24 @@ function buildFunctionDeclarations(
     });
   }
 
+  if (includeEndCall && !declarations.some((d) => d.name === 'end_call')) {
+    declarations.push({
+      name: 'end_call',
+      description:
+        'Gracefully hang up and disconnect the phone call automatically AFTER finishing your closing message / goodbye to the customer. Only invoke this when the conversation is genuinely complete.',
+      ...(isExtendedThinking ? { behavior: Behavior.NON_BLOCKING } : {}),
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          reason: {
+            type: Type.STRING,
+            description: 'Short reason for ending the call (e.g. caller_done, quote_completed, goodbye).',
+          },
+        },
+      },
+    });
+  }
+
   return declarations;
 }
 
@@ -1226,6 +1341,7 @@ interface ToolExecutionContext {
   agentTools?: AgentTool[];
   googleAccessToken?: string | null;
   onRequestTransfer?: (info: { department?: string; reason?: string }) => boolean;
+  onRequestEndCall?: (reason: string) => void;
   onCrmLookup?: (crmInfo: LiveCallerCrmInfo) => void;
 }
 
@@ -1876,6 +1992,20 @@ async function executeAgentTool(
         },
       };
     }
+    case 'end_call': {
+      const reason = String(args.reason ?? 'caller_done').trim().slice(0, 80) || 'caller_done';
+      ctx.onRequestEndCall?.(reason);
+      return {
+        capturedLead: null,
+        result: {
+          status: 'ok',
+          action: 'ending_call',
+          reason,
+          instruction:
+            'If you have not already spoken your final closing goodbye message, speak it warmly in 1 short sentence now. The call will hang up automatically right after your audio finishes.',
+        },
+      };
+    }
     default: {
       const configuredTool = ctx.agentTools?.find(
         (t) => t.name === name && t.enabled && t.webhook?.url
@@ -2289,6 +2419,10 @@ function sanitizeIncomingAgent(raw: unknown): VoiceAgent | null {
       typeof candidate.outboundGreeting === 'string'
         ? candidate.outboundGreeting.slice(0, 600)
         : '',
+    closingGreeting:
+      typeof candidate.closingGreeting === 'string'
+        ? candidate.closingGreeting.slice(0, 600)
+        : '',
     systemInstruction:
       typeof candidate.systemInstruction === 'string'
         ? candidate.systemInstruction.slice(0, 30000)
@@ -2303,6 +2437,19 @@ function sanitizeIncomingAgent(raw: unknown): VoiceAgent | null {
       confirmBeforeActions: Boolean(candidate.behavior?.confirmBeforeActions ?? true),
       speakFirstOnConnect: Boolean(candidate.behavior?.speakFirstOnConnect ?? true),
       greetCallerByName: Boolean(candidate.behavior?.greetCallerByName ?? true),
+      autoEndCall: Boolean(candidate.behavior?.autoEndCall ?? false),
+      endCallDelaySeconds:
+        typeof candidate.behavior?.endCallDelaySeconds === 'number' &&
+        Number.isFinite(candidate.behavior.endCallDelaySeconds)
+          ? Math.max(0.5, Math.min(5, candidate.behavior.endCallDelaySeconds))
+          : 1.5,
+      idleTimeoutSeconds:
+        typeof candidate.behavior?.idleTimeoutSeconds === 'number' &&
+        Number.isFinite(candidate.behavior.idleTimeoutSeconds)
+          ? candidate.behavior.idleTimeoutSeconds < 10
+            ? 0
+            : Math.min(120, Math.round(candidate.behavior.idleTimeoutSeconds))
+          : 0,
     },
     tools: sanitizeAgentTools(candidate.tools),
     updatedAt: new Date().toISOString(),
@@ -5516,10 +5663,86 @@ async function startServer() {
       webFirstNudgeAtMs = null;
       webNudgeAttempts = 0;
     };
+    // Auto-hangup state (end_call tool + optional idle silence timeout) for browser web calls
+    let webEndCallRequested = false;
+    let webEndCallTimer: ReturnType<typeof setInterval> | null = null;
+    let webEndCallFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let webLastCallerActivityAtMs = Date.now();
+    let webIdleTimeoutTriggered = false;
+    const scheduleWebAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
+      if (isClosing || webEndCallRequested) return;
+      webEndCallRequested = true;
+      clearWebWatchdog();
+      const requestedAt = Date.now();
+      const delayMs = webCallAgent ? clampEndCallDelayMs(webCallAgent) : 1500;
+      let turnCompletedAfter = alreadyTurnCompleted;
+      const markComplete = () => { turnCompletedAfter = true; };
+      webEndCallOnTurnComplete = markComplete;
+      logVoiceDiag('web', webCallId, 'auto_hangup_scheduled', { reason, delayMs });
+
+      webEndCallTimer = setInterval(() => {
+        if (isClosing) {
+          if (webEndCallTimer) { clearInterval(webEndCallTimer); webEndCallTimer = null; }
+          return;
+        }
+        const sarvamStillSpeaking = Boolean(sarvamSession?.isSpeaking());
+        const waitedMs = Date.now() - requestedAt;
+        const readyToSend =
+          (!sarvamStillSpeaking && turnCompletedAfter) ||
+          (!sarvamStillSpeaking && waitedMs >= 2600) ||
+          waitedMs >= 14000;
+        if (!readyToSend) return;
+        if (webEndCallTimer) { clearInterval(webEndCallTimer); webEndCallTimer = null; }
+        webEndCallOnTurnComplete = null;
+        logVoiceDiag('web', webCallId, 'auto_hangup_sent', { reason, waitedMs, delayMs });
+        sendToClient({ type: 'end_call', reason, delayMs });
+        webEndCallFallbackTimer = setTimeout(() => {
+          if (!isClosing) {
+            closeLiveSession();
+            if (clientWs.readyState === WebSocket.OPEN) {
+              try { clientWs.close(); } catch { /* ignore */ }
+            }
+          }
+        }, delayMs + 8000);
+      }, 200);
+    };
+    let webEndCallOnTurnComplete: (() => void) | null = null;
+
     const webWatchdogTimer = setInterval(() => {
-      if (isClosing || !liveSession || !webCallAgent || webToolInFlight > 0) return;
-      if (webAwaitingReplySinceMs === null || webNudgeAttempts >= 2) return;
+      if (isClosing || !webCallAgent || webEndCallRequested) return;
       const nowMs = Date.now();
+
+      // Idle caller silence timeout safety net (Option 3)
+      const idleTimeoutMs = webCallAgent.behavior?.autoEndCall ? resolveIdleTimeoutMs(webCallAgent) : 0;
+      const aiBusy = Boolean(sarvamSession?.isSpeaking()) || webToolInFlight > 0;
+      if (
+        idleTimeoutMs > 0 &&
+        !webIdleTimeoutTriggered &&
+        !aiBusy &&
+        webTranscript.some((e) => e.role === 'agent') &&
+        nowMs - webLastCallerActivityAtMs >= idleTimeoutMs
+      ) {
+        webIdleTimeoutTriggered = true;
+        const closingLine = resolveClosingGreetingText(webCallAgent);
+        logVoiceDiag('web', webCallId, 'idle_timeout_closing', { idleMs: nowMs - webLastCallerActivityAtMs });
+        if (sarvamSession) {
+          sarvamSession.speakGreeting(closingLine);
+        } else if (liveSession) {
+          try {
+            sendLiveGreetingPrompt(
+              liveSession,
+              isTamilOnlyAgent(webCallAgent)
+                ? `The caller has been silent. Speak this polite closing message ONCE in STRICT TAMIL ONLY and then end the call: "${closingLine}"`
+                : `The caller has been silent. Speak this polite closing message ONCE and then end the call: "${closingLine}"`
+            );
+          } catch { /* ignore */ }
+        }
+        scheduleWebAutoHangup('idle_timeout');
+        return;
+      }
+
+      if (!liveSession || webToolInFlight > 0) return;
+      if (webAwaitingReplySinceMs === null || webNudgeAttempts >= 2) return;
       const waitedMs = nowMs - webAwaitingReplySinceMs;
       const shouldFirst = webNudgeAttempts === 0 && waitedMs >= SILENCE_WATCHDOG_FIRST_MS;
       const shouldSecond =
@@ -5628,6 +5851,8 @@ async function startServer() {
       if (isClosing) return;
       isClosing = true;
       clearInterval(webWatchdogTimer);
+      if (webEndCallTimer) { clearInterval(webEndCallTimer); webEndCallTimer = null; }
+      if (webEndCallFallbackTimer) { clearTimeout(webEndCallFallbackTimer); webEndCallFallbackTimer = null; }
       webGoogleAccessToken = null;
       if (webCallId) {
         liveOps.unregisterCall(webCallId);
@@ -5683,7 +5908,8 @@ async function startServer() {
           const functionDeclarations = buildFunctionDeclarations(
             agent.tools ?? [],
             isExtendedThinking,
-            agent.id
+            agent.id,
+            Boolean(agent.behavior?.autoEndCall)
           );
 
           if (agent.voiceEngine === 'sarvam') {
@@ -5715,6 +5941,7 @@ async function startServer() {
                     agentName: agent.name,
                     agentTools: agent.tools,
                     googleAccessToken: webGoogleAccessToken,
+                    onRequestEndCall: (reason) => scheduleWebAutoHangup(reason),
                     onCrmLookup: (crmInfo) => {
                       liveOps.updateCall(webCallId, {
                         crmInfo,
@@ -5730,6 +5957,7 @@ async function startServer() {
                 };
               },
               onInputTranscript: (text) => {
+                webLastCallerActivityAtMs = Date.now();
                 appendWebTranscript('user', text);
                 liveOps.updateCall(webCallId, {
                   activity: 'listening',
@@ -5748,6 +5976,7 @@ async function startServer() {
                 sendToClient({ type: 'output_transcript', text });
               },
               onAudio24k: (pcm24k) => {
+                webLastCallerActivityAtMs = Date.now();
                 liveOps.updateCall(webCallId, { activity: 'speaking' });
                 if (audioRecorder) {
                   audioRecorder.appendAgentPcm16k(resamplePcm16(pcm24k, 24000, 16000));
@@ -5756,6 +5985,15 @@ async function startServer() {
               },
               onTurnComplete: () => {
                 webCurrentTurnRole = null;
+                webLastCallerActivityAtMs = Date.now();
+                if (webEndCallOnTurnComplete) webEndCallOnTurnComplete();
+                if (!webEndCallRequested && webCallAgent?.behavior?.autoEndCall) {
+                  const lastAgent = [...webTranscript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+                  const lastUser = [...webTranscript].reverse().find((e) => e.role === 'user')?.text ?? '';
+                  if (lastUser && shouldTriggerAutoHangupFromReply(webCallAgent, lastUser, lastAgent)) {
+                    scheduleWebAutoHangup('closing_greeting', true);
+                  }
+                }
                 liveOps.updateCall(webCallId, { activity: 'listening' });
                 sendToClient({ type: 'turn_complete' });
               },
@@ -5966,6 +6204,15 @@ async function startServer() {
 
                 if (content?.turnComplete) {
                   webCurrentTurnRole = null;
+                  webLastCallerActivityAtMs = Date.now();
+                  if (webEndCallOnTurnComplete) webEndCallOnTurnComplete();
+                  if (!webEndCallRequested && webCallAgent?.behavior?.autoEndCall) {
+                    const lastAgent = [...webTranscript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+                    const lastUser = [...webTranscript].reverse().find((e) => e.role === 'user')?.text ?? '';
+                    if (lastUser && shouldTriggerAutoHangupFromReply(webCallAgent, lastUser, lastAgent)) {
+                      scheduleWebAutoHangup('closing_greeting', true);
+                    }
+                  }
                   if (!webTurnHadAudio && webToolInFlight === 0) {
                     logVoiceDiag('web', webCallId, 'turn_complete_no_audio', {
                       hadOutputText: webTurnHadOutputText,
@@ -6032,6 +6279,7 @@ async function startServer() {
                           agentName: webCallAgent?.name ?? 'Priya',
                           agentTools: webCallAgent?.tools,
                           googleAccessToken: webGoogleAccessToken,
+                          onRequestEndCall: (reason) => scheduleWebAutoHangup(reason),
                           onCrmLookup: (crmInfo) => {
                             liveOps.updateCall(webCallId, {
                               crmInfo,
@@ -6193,6 +6441,9 @@ async function startServer() {
 
         if (msg.type === 'audio' && typeof msg.data === 'string') {
           const pcmBuf = Buffer.from(msg.data, 'base64');
+          if (isPcm16kSpeechEnergy(pcmBuf)) {
+            webLastCallerActivityAtMs = Date.now();
+          }
           if (audioRecorder && !isClosing) {
             audioRecorder.appendCallerPcm16k(pcmBuf);
           }
@@ -6380,11 +6631,91 @@ async function startServer() {
       telecmiNudgeAttempts = 0;
     };
 
+    // Auto-hangup state (end_call tool + optional idle silence timeout) for TeleCMI calls
+    let telecmiEndCallRequested = false;
+    let telecmiEndCallTimer: ReturnType<typeof setInterval> | null = null;
+    let telecmiEndCallOnTurnComplete: (() => void) | null = null;
+    let telecmiLastCallerActivityAtMs = Date.now();
+    let telecmiIdleTimeoutTriggered = false;
+    const scheduleTelecmiAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
+      if (isClosing || telecmiEndCallRequested) return;
+      telecmiEndCallRequested = true;
+      clearTelecmiWatchdog();
+      const requestedAt = Date.now();
+      const delayMs = clampEndCallDelayMs(agent);
+      let turnCompletedAfter = alreadyTurnCompleted;
+      let drainReachedAtMs: number | null = null;
+      telecmiEndCallOnTurnComplete = () => { turnCompletedAfter = true; };
+      logVoiceDiag('telecmi', callLog.id, 'auto_hangup_scheduled', { reason, delayMs });
+
+      telecmiEndCallTimer = setInterval(() => {
+        if (isClosing) {
+          if (telecmiEndCallTimer) { clearInterval(telecmiEndCallTimer); telecmiEndCallTimer = null; }
+          return;
+        }
+        const sarvamSpeaking = Boolean(sarvamTelecmiSession?.isSpeaking());
+        const queueEmpty = outboundPcmQueue.length === 0;
+        const waitedMs = Date.now() - requestedAt;
+        const speechFinished =
+          queueEmpty && !sarvamSpeaking && (turnCompletedAfter || waitedMs >= 2600);
+        if (speechFinished) {
+          if (drainReachedAtMs === null) drainReachedAtMs = Date.now();
+          if (Date.now() - drainReachedAtMs >= delayMs) {
+            if (telecmiEndCallTimer) { clearInterval(telecmiEndCallTimer); telecmiEndCallTimer = null; }
+            telecmiEndCallOnTurnComplete = null;
+            logVoiceDiag('telecmi', callLog.id, 'auto_hangup_executing', { reason, waitedMs });
+            appendTelecmiSystemEvent(`Call ended automatically (${reason})`);
+            cleanupTelecmiBridge('completed');
+            return;
+          }
+        } else {
+          drainReachedAtMs = null;
+        }
+        if (waitedMs >= 16000) {
+          if (telecmiEndCallTimer) { clearInterval(telecmiEndCallTimer); telecmiEndCallTimer = null; }
+          telecmiEndCallOnTurnComplete = null;
+          logVoiceDiag('telecmi', callLog.id, 'auto_hangup_ceiling', { reason, waitedMs });
+          cleanupTelecmiBridge('completed');
+        }
+      }, 200);
+    };
+
     const telecmiWatchdogTimer = setInterval(() => {
-      if (isClosing || !liveSession || liveTakeover.isHumanControlled(callLog.id)) return;
+      if (isClosing || liveTakeover.isHumanControlled(callLog.id) || telecmiEndCallRequested) return;
+      const nowMs = Date.now();
+
+      const idleTimeoutMs = agent.behavior?.autoEndCall ? resolveIdleTimeoutMs(agent) : 0;
+      if (
+        idleTimeoutMs > 0 &&
+        !telecmiIdleTimeoutTriggered &&
+        telecmiToolInFlight === 0 &&
+        !isTelecmiAiPlaybackActive() &&
+        !sarvamTelecmiSession?.isSpeaking() &&
+        callLog.transcript.some((e) => e.role === 'agent') &&
+        nowMs - telecmiLastCallerActivityAtMs >= idleTimeoutMs
+      ) {
+        telecmiIdleTimeoutTriggered = true;
+        const closingLine = resolveClosingGreetingText(agent);
+        logVoiceDiag('telecmi', callLog.id, 'idle_timeout_closing', { idleMs: nowMs - telecmiLastCallerActivityAtMs });
+        if (sarvamTelecmiSession) {
+          sarvamTelecmiSession.speakGreeting(closingLine);
+        } else if (liveSession) {
+          try {
+            sendLiveGreetingPrompt(
+              liveSession,
+              isTamilOnlyAgent(agent)
+                ? `The caller has been silent. Speak this polite closing message ONCE in STRICT TAMIL ONLY and then end the call: "${closingLine}"`
+                : `The caller has been silent. Speak this polite closing message ONCE and then end the call: "${closingLine}"`
+            );
+          } catch { /* ignore */ }
+        }
+        scheduleTelecmiAutoHangup('idle_timeout');
+        return;
+      }
+
+      if (!liveSession) return;
       if (telecmiToolInFlight > 0 || isTelecmiAiPlaybackActive()) return;
       if (telecmiAwaitingReplySinceMs === null || telecmiNudgeAttempts >= 2) return;
-      const nowMs = Date.now();
       const waitedMs = nowMs - telecmiAwaitingReplySinceMs;
       const shouldFirst = telecmiNudgeAttempts === 0 && waitedMs >= SILENCE_WATCHDOG_FIRST_MS;
       const shouldSecond =
@@ -6486,6 +6817,7 @@ async function startServer() {
       liveOps.unregisterCall(callLog.id);
       clearInterval(flushTimer);
       clearInterval(telecmiWatchdogTimer);
+      if (telecmiEndCallTimer) { clearInterval(telecmiEndCallTimer); telecmiEndCallTimer = null; }
       outboundPcmQueue = Buffer.alloc(0);
       callLog.durationSeconds = Math.max(
         1,
@@ -6572,6 +6904,9 @@ async function startServer() {
             ? data
             : Buffer.from(data as ArrayBuffer);
           const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
+          if (!isTelecmiAiPlaybackActive() && isPcm16kSpeechEnergy(pcm16k)) {
+            telecmiLastCallerActivityAtMs = Date.now();
+          }
           telecmiRecorder.appendCallerPcm16k(pcm16k);
           liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
@@ -6644,7 +6979,8 @@ async function startServer() {
       const functionDeclarations = buildFunctionDeclarations(
         agent.tools ?? [],
         isExtendedThinking,
-        agent.id
+        agent.id,
+        Boolean(agent.behavior?.autoEndCall)
       );
 
       const telecmiCallerCtx = await resolveIncomingCallerContextAsync(
@@ -6730,6 +7066,7 @@ async function startServer() {
               agentName: agent.name,
               agentTools: agent.tools,
               onRequestTransfer: (info) => liveTakeover.requestTransfer(callLog.id, info),
+              onRequestEndCall: (reason) => scheduleTelecmiAutoHangup(reason),
               onCrmLookup: (crmInfo) => {
                 liveOps.updateCall(callLog.id, {
                   crmInfo,
@@ -6764,6 +7101,15 @@ async function startServer() {
           onTurnComplete: () => {
             currentTurnRole = null;
             telecmiTurnCompletePendingFlush = true;
+            telecmiLastCallerActivityAtMs = Date.now();
+            if (telecmiEndCallOnTurnComplete) telecmiEndCallOnTurnComplete();
+            if (!telecmiEndCallRequested && agent.behavior?.autoEndCall) {
+              const lastAgent = [...callLog.transcript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+              const lastUser = [...callLog.transcript].reverse().find((e) => e.role === 'user')?.text ?? '';
+              if (lastUser && shouldTriggerAutoHangupFromReply(agent, lastUser, lastAgent)) {
+                scheduleTelecmiAutoHangup('closing_greeting', true);
+              }
+            }
             callLog.usage = usageTracker.commitTurn();
             liveOps.updateCall(callLog.id, {
               activity: 'listening',
@@ -6879,6 +7225,15 @@ async function startServer() {
             if (content?.turnComplete) {
               currentTurnRole = null;
               telecmiTurnCompletePendingFlush = true;
+              telecmiLastCallerActivityAtMs = Date.now();
+              if (telecmiEndCallOnTurnComplete) telecmiEndCallOnTurnComplete();
+              if (!telecmiEndCallRequested && agent.behavior?.autoEndCall) {
+                const lastAgent = [...callLog.transcript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+                const lastUser = [...callLog.transcript].reverse().find((e) => e.role === 'user')?.text ?? '';
+                if (lastUser && shouldTriggerAutoHangupFromReply(agent, lastUser, lastAgent)) {
+                  scheduleTelecmiAutoHangup('closing_greeting', true);
+                }
+              }
               if (!telecmiTurnHadAudio && telecmiToolInFlight === 0) {
                 logVoiceDiag('telecmi', callLog.id, 'turn_complete_no_audio', {
                   hadOutputText: telecmiTurnHadOutputText,
@@ -6953,6 +7308,7 @@ async function startServer() {
                     agentTools: agent.tools,
                     onRequestTransfer: (info) =>
                       liveTakeover.requestTransfer(callLog.id, info),
+                    onRequestEndCall: (reason) => scheduleTelecmiAutoHangup(reason),
                     onCrmLookup: (crmInfo) => {
                       liveOps.updateCall(callLog.id, {
                         crmInfo,
@@ -7179,11 +7535,91 @@ async function startServer() {
       sipNudgeAttempts = 0;
     };
 
+    // Auto-hangup state (end_call tool + optional idle silence timeout) for SIP Trunk calls
+    let sipEndCallRequested = false;
+    let sipEndCallTimer: ReturnType<typeof setInterval> | null = null;
+    let sipEndCallOnTurnComplete: (() => void) | null = null;
+    let sipLastCallerActivityAtMs = Date.now();
+    let sipIdleTimeoutTriggered = false;
+    const scheduleSipAutoHangup = (reason: string, alreadyTurnCompleted = false) => {
+      if (isClosing || sipEndCallRequested) return;
+      sipEndCallRequested = true;
+      clearSipWatchdog();
+      const requestedAt = Date.now();
+      const delayMs = clampEndCallDelayMs(agent);
+      let turnCompletedAfter = alreadyTurnCompleted;
+      let drainReachedAtMs: number | null = null;
+      sipEndCallOnTurnComplete = () => { turnCompletedAfter = true; };
+      logVoiceDiag('sip', callLog.id, 'auto_hangup_scheduled', { reason, delayMs });
+
+      sipEndCallTimer = setInterval(() => {
+        if (isClosing) {
+          if (sipEndCallTimer) { clearInterval(sipEndCallTimer); sipEndCallTimer = null; }
+          return;
+        }
+        const sarvamSpeaking = Boolean(sarvamSipSession?.isSpeaking());
+        const queueEmpty = outboundQueue.length === 0;
+        const waitedMs = Date.now() - requestedAt;
+        const speechFinished =
+          queueEmpty && !sarvamSpeaking && (turnCompletedAfter || waitedMs >= 2600);
+        if (speechFinished) {
+          if (drainReachedAtMs === null) drainReachedAtMs = Date.now();
+          if (Date.now() - drainReachedAtMs >= delayMs) {
+            if (sipEndCallTimer) { clearInterval(sipEndCallTimer); sipEndCallTimer = null; }
+            sipEndCallOnTurnComplete = null;
+            logVoiceDiag('sip', callLog.id, 'auto_hangup_executing', { reason, waitedMs });
+            appendSipSystemEvent(`Call ended automatically (${reason})`);
+            cleanupSipBridge('completed');
+            return;
+          }
+        } else {
+          drainReachedAtMs = null;
+        }
+        if (waitedMs >= 16000) {
+          if (sipEndCallTimer) { clearInterval(sipEndCallTimer); sipEndCallTimer = null; }
+          sipEndCallOnTurnComplete = null;
+          logVoiceDiag('sip', callLog.id, 'auto_hangup_ceiling', { reason, waitedMs });
+          cleanupSipBridge('completed');
+        }
+      }, 200);
+    };
+
     const sipWatchdogTimer = setInterval(() => {
-      if (isClosing || !liveSession || liveTakeover.isHumanControlled(callLog.id)) return;
+      if (isClosing || liveTakeover.isHumanControlled(callLog.id) || sipEndCallRequested) return;
+      const nowMs = Date.now();
+
+      const idleTimeoutMs = agent.behavior?.autoEndCall ? resolveIdleTimeoutMs(agent) : 0;
+      if (
+        idleTimeoutMs > 0 &&
+        !sipIdleTimeoutTriggered &&
+        sipToolInFlight === 0 &&
+        !isSipAiPlaybackActive() &&
+        !sarvamSipSession?.isSpeaking() &&
+        callLog.transcript.some((e) => e.role === 'agent') &&
+        nowMs - sipLastCallerActivityAtMs >= idleTimeoutMs
+      ) {
+        sipIdleTimeoutTriggered = true;
+        const closingLine = resolveClosingGreetingText(agent);
+        logVoiceDiag('sip', callLog.id, 'idle_timeout_closing', { idleMs: nowMs - sipLastCallerActivityAtMs });
+        if (sarvamSipSession) {
+          sarvamSipSession.speakGreeting(closingLine);
+        } else if (liveSession) {
+          try {
+            sendLiveGreetingPrompt(
+              liveSession,
+              isTamilOnlyAgent(agent)
+                ? `The caller has been silent. Speak this polite closing message ONCE in STRICT TAMIL ONLY and then end the call: "${closingLine}"`
+                : `The caller has been silent. Speak this polite closing message ONCE and then end the call: "${closingLine}"`
+            );
+          } catch { /* ignore */ }
+        }
+        scheduleSipAutoHangup('idle_timeout');
+        return;
+      }
+
+      if (!liveSession) return;
       if (sipToolInFlight > 0 || isSipAiPlaybackActive()) return;
       if (sipAwaitingReplySinceMs === null || sipNudgeAttempts >= 2) return;
-      const nowMs = Date.now();
       const waitedMs = nowMs - sipAwaitingReplySinceMs;
       const shouldFirst = sipNudgeAttempts === 0 && waitedMs >= SILENCE_WATCHDOG_FIRST_MS;
       const shouldSecond =
@@ -7406,6 +7842,7 @@ async function startServer() {
       liveTakeover.unregisterCall(callLog.id);
       clearInterval(paceTimer);
       clearInterval(sipWatchdogTimer);
+      if (sipEndCallTimer) { clearInterval(sipEndCallTimer); sipEndCallTimer = null; }
       clearInterval(telemetryFlushTimer);
       flushPacketTelemetry();
       decrementActiveSipCalls();
@@ -7489,6 +7926,9 @@ async function startServer() {
             : Buffer.from(data as ArrayBuffer);
           noteInboundAudioPacket();
           const pcm16k = sipFrameToPcm16k(rawBuf, codec);
+          if (!isSipAiPlaybackActive() && isPcm16kSpeechEnergy(pcm16k)) {
+            sipLastCallerActivityAtMs = Date.now();
+          }
           sipRecorder.appendCallerPcm16k(pcm16k);
           liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
           if (liveTakeover.isHumanControlled(callLog.id)) {
@@ -7587,7 +8027,8 @@ async function startServer() {
       const functionDeclarations = buildFunctionDeclarations(
         agent.tools ?? [],
         isExtendedThinking,
-        agent.id
+        agent.id,
+        Boolean(agent.behavior?.autoEndCall)
       );
 
       const sipCallerCtx = await resolveIncomingCallerContextAsync(
@@ -7684,6 +8125,7 @@ async function startServer() {
               agentName: agent.name,
               agentTools: agent.tools,
               onRequestTransfer: (info) => liveTakeover.requestTransfer(callLog.id, info),
+              onRequestEndCall: (reason) => scheduleSipAutoHangup(reason),
               onCrmLookup: (crmInfo) => {
                 liveOps.updateCall(callLog.id, {
                   crmInfo,
@@ -7715,6 +8157,15 @@ async function startServer() {
           onTurnComplete: () => {
             currentTurnRole = null;
             sipTurnCompletePendingFlush = true;
+            sipLastCallerActivityAtMs = Date.now();
+            if (sipEndCallOnTurnComplete) sipEndCallOnTurnComplete();
+            if (!sipEndCallRequested && agent.behavior?.autoEndCall) {
+              const lastAgent = [...callLog.transcript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+              const lastUser = [...callLog.transcript].reverse().find((e) => e.role === 'user')?.text ?? '';
+              if (lastUser && shouldTriggerAutoHangupFromReply(agent, lastUser, lastAgent)) {
+                scheduleSipAutoHangup('closing_greeting', true);
+              }
+            }
             callLog.usage = usageTracker.commitTurn();
             liveOps.updateCall(callLog.id, {
               activity: 'listening',
@@ -7829,6 +8280,15 @@ async function startServer() {
             if (content?.turnComplete) {
               currentTurnRole = null;
               sipTurnCompletePendingFlush = true;
+              sipLastCallerActivityAtMs = Date.now();
+              if (sipEndCallOnTurnComplete) sipEndCallOnTurnComplete();
+              if (!sipEndCallRequested && agent.behavior?.autoEndCall) {
+                const lastAgent = [...callLog.transcript].reverse().find((e) => e.role === 'agent')?.text ?? '';
+                const lastUser = [...callLog.transcript].reverse().find((e) => e.role === 'user')?.text ?? '';
+                if (lastUser && shouldTriggerAutoHangupFromReply(agent, lastUser, lastAgent)) {
+                  scheduleSipAutoHangup('closing_greeting', true);
+                }
+              }
               if (!sipTurnHadAudio && sipToolInFlight === 0) {
                 logVoiceDiag('sip', callLog.id, 'turn_complete_no_audio', {
                   hadOutputText: sipTurnHadOutputText,
@@ -7900,6 +8360,7 @@ async function startServer() {
                     agentTools: agent.tools,
                     onRequestTransfer: (info) =>
                       liveTakeover.requestTransfer(callLog.id, info),
+                    onRequestEndCall: (reason) => scheduleSipAutoHangup(reason),
                     onCrmLookup: (crmInfo) => {
                       liveOps.updateCall(callLog.id, {
                         crmInfo,

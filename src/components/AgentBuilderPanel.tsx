@@ -897,6 +897,10 @@ export function AgentBuilderPanel({
                           key: 'greetCallerByName',
                           label: 'Look up incoming caller in Leads & greet by name',
                         },
+                        {
+                          key: 'autoEndCall',
+                          label: 'Hang up automatically after closing greeting',
+                        },
                       ] as const
                     ).map((item) => (
                       <label
@@ -923,6 +927,95 @@ export function AgentBuilderPanel({
                       </label>
                     ))}
                   </div>
+
+                  {agent.behavior.autoEndCall && (
+                    <div className="mt-3 pt-3 border-t border-slate-100 space-y-3 bg-[#F8F9FA] rounded-lg p-3.5">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="agent-closing-greeting"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Closing Greeting / End Note (Optional)
+                          </label>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                            {(agent.closingGreeting ?? '').length} chars
+                          </span>
+                        </div>
+                        <input
+                          id="agent-closing-greeting"
+                          type="text"
+                          disabled={isCallActive}
+                          value={agent.closingGreeting ?? ''}
+                          onChange={(e) =>
+                            updateField('closingGreeting', e.target.value)
+                          }
+                          placeholder="e.g. ரொம்ப நன்றிங்க, இனிய நாள்! / Thank you for calling, have a great day!"
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:bg-slate-50 disabled:text-slate-500 transition-colors"
+                        />
+                        <p className="text-[11px] text-slate-500">
+                          When the conversation wraps up, the agent speaks this closing message and hangs up automatically once audio finishes playing (works on SIP Trunk, TeleCMI, and Web test calls).
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="agent-end-call-delay"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Wait After Closing Audio
+                          </label>
+                          <select
+                            id="agent-end-call-delay"
+                            disabled={isCallActive}
+                            value={String(agent.behavior.endCallDelaySeconds ?? 1.5)}
+                            onChange={(e) =>
+                              updateField('behavior', {
+                                ...agent.behavior,
+                                endCallDelaySeconds: Number(e.target.value),
+                              })
+                            }
+                            className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:bg-slate-50 disabled:text-slate-500"
+                          >
+                            <option value="0.5">0.5 seconds (instant)</option>
+                            <option value="1">1.0 second</option>
+                            <option value="1.5">1.5 seconds (recommended)</option>
+                            <option value="2">2.0 seconds</option>
+                            <option value="3">3.0 seconds</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="agent-idle-timeout"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Auto-Hangup on Caller Silence
+                          </label>
+                          <select
+                            id="agent-idle-timeout"
+                            disabled={isCallActive}
+                            value={String(agent.behavior.idleTimeoutSeconds ?? 0)}
+                            onChange={(e) =>
+                              updateField('behavior', {
+                                ...agent.behavior,
+                                idleTimeoutSeconds: Number(e.target.value),
+                              })
+                            }
+                            className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:bg-slate-50 disabled:text-slate-500"
+                          >
+                            <option value="0">Off (end only after goodbye)</option>
+                            <option value="15">15 seconds of silence</option>
+                            <option value="20">20 seconds of silence</option>
+                            <option value="30">30 seconds of silence</option>
+                            <option value="45">45 seconds of silence</option>
+                            <option value="60">60 seconds of silence</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </>

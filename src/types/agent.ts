@@ -58,6 +58,9 @@ export interface AgentBehavior {
   confirmBeforeActions: boolean;
   speakFirstOnConnect: boolean;
   greetCallerByName?: boolean;
+  autoEndCall?: boolean;
+  endCallDelaySeconds?: number;
+  idleTimeoutSeconds?: number;
 }
 
 export interface VoiceAgent {
@@ -75,6 +78,7 @@ export interface VoiceAgent {
   openingGreeting: string;
   knownCallerGreeting?: string;
   outboundGreeting?: string;
+  closingGreeting?: string;
   systemInstruction: string;
   knowledgeNotes: string;
   behavior: AgentBehavior;

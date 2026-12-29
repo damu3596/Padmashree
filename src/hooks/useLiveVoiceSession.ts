@@ -463,6 +463,34 @@ export function useLiveVoiceSession({
               return;
             }
 
+            if (msg.type === 'end_call') {
+              const delayMs =
+                typeof msg.delayMs === 'number' && Number.isFinite(msg.delayMs)
+                  ? Math.max(300, Math.min(5000, msg.delayMs))
+                  : 1500;
+              const startedWait = Date.now();
+              const checkDrainAndHangup = () => {
+                const outCtx = outputAudioCtxRef.current;
+                const audioDrained =
+                  activeSourcesRef.current.size === 0 ||
+                  !outCtx ||
+                  outCtx.state === 'suspended';
+                if (audioDrained || Date.now() - startedWait >= 12000) {
+                  setTimeout(() => {
+                    if (wsRef.current) {
+                      cleanupResources(true);
+                      setConnectionState('idle');
+                      setActivityState('standby');
+                    }
+                  }, delayMs);
+                  return;
+                }
+                setTimeout(checkDrainAndHangup, 150);
+              };
+              checkDrainAndHangup();
+              return;
+            }
+
             if (msg.type === 'tool_call') {
               appendToolEntry(
                 String(msg.name ?? 'tool'),
