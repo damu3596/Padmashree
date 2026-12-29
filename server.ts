@@ -6562,6 +6562,83 @@ async function startServer() {
       }
     };
 
+    // Register WebSocket listeners BEFORE async CRM/voice-engine setup so early audio
+    // and hangup events are never dropped on either Sarvam AI or Gemini Live calls.
+    telecmiWs.on('message', (data, isBinary) => {
+      if (isClosing) return;
+      try {
+        if (isBinary) {
+          const rawBuf = Buffer.isBuffer(data)
+            ? data
+            : Buffer.from(data as ArrayBuffer);
+          const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
+          telecmiRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamTelecmiSession) {
+            const frameToSend = isTelecmiAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamTelecmiSession.sendPcm16k(frameToSend);
+            return;
+          }
+          if (!liveSession) return;
+          // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
+          const frameToSend = isTelecmiAiPlaybackActive()
+            ? Buffer.alloc(pcm16k.length)
+            : pcm16k;
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: frameToSend.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+          return;
+        }
+
+        // Optional JSON media/metadata frames supported by some PIOPIY wrappers
+        const parsed = JSON.parse(data.toString());
+        if (typeof parsed.audioContent === 'string' && parsed.audioContent.length > 0) {
+          const rawBuf = Buffer.from(parsed.audioContent, 'base64');
+          const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
+          telecmiRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamTelecmiSession) {
+            const frameToSend = isTelecmiAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamTelecmiSession.sendPcm16k(frameToSend);
+            return;
+          }
+          if (!liveSession) return;
+          const frameToSend = isTelecmiAiPlaybackActive()
+            ? Buffer.alloc(pcm16k.length)
+            : pcm16k;
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: frameToSend.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        }
+      } catch {
+        // ignore non-audio metadata frames
+      }
+    });
+
+    telecmiWs.on('close', () => {
+      cleanupTelecmiBridge('completed');
+    });
+
+    telecmiWs.on('error', () => {
+      cleanupTelecmiBridge('failed');
+    });
+
     try {
       const ai = createGeminiClient();
       const functionDeclarations = buildFunctionDeclarations(
@@ -6744,8 +6821,7 @@ async function startServer() {
           });
           sarvamTelecmiSession.speakGreeting(spokenGreeting);
         }
-        return;
-      }
+      } else {
 
       const liveConfig: Record<string, unknown> = {
         responseModalities: [Modality.AUDIO],
@@ -6983,86 +7059,13 @@ async function startServer() {
         });
         sendLiveGreetingPrompt(liveSession, greetingPrompt);
       }
+      }
     } catch (err) {
-      console.error('Failed to open Gemini Live session for TeleCMI call:', err);
+      const engineLabel = agent.voiceEngine === 'sarvam' ? 'Sarvam AI' : 'Gemini Live';
+      console.error(`Failed to open ${engineLabel} session for TeleCMI call:`, err);
       cleanupTelecmiBridge('failed');
       return;
     }
-
-    telecmiWs.on('message', (data, isBinary) => {
-      if (isClosing) return;
-      try {
-        if (isBinary) {
-          const rawBuf = Buffer.isBuffer(data)
-            ? data
-            : Buffer.from(data as ArrayBuffer);
-          const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
-          telecmiRecorder.appendCallerPcm16k(pcm16k);
-          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
-          if (liveTakeover.isHumanControlled(callLog.id)) {
-            return;
-          }
-          if (sarvamTelecmiSession) {
-            const frameToSend = isTelecmiAiPlaybackActive()
-              ? Buffer.alloc(pcm16k.length)
-              : pcm16k;
-            sarvamTelecmiSession.sendPcm16k(frameToSend);
-            return;
-          }
-          if (!liveSession) return;
-          // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
-          const frameToSend = isTelecmiAiPlaybackActive()
-            ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: frameToSend.toString('base64'),
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-          return;
-        }
-
-        // Optional JSON media/metadata frames supported by some PIOPIY wrappers
-        const parsed = JSON.parse(data.toString());
-        if (typeof parsed.audioContent === 'string' && parsed.audioContent.length > 0) {
-          const rawBuf = Buffer.from(parsed.audioContent, 'base64');
-          const pcm16k = resamplePcm16(rawBuf, telecmiSampleRate, 16000);
-          telecmiRecorder.appendCallerPcm16k(pcm16k);
-          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
-          if (liveTakeover.isHumanControlled(callLog.id)) {
-            return;
-          }
-          if (sarvamTelecmiSession) {
-            const frameToSend = isTelecmiAiPlaybackActive()
-              ? Buffer.alloc(pcm16k.length)
-              : pcm16k;
-            sarvamTelecmiSession.sendPcm16k(frameToSend);
-            return;
-          }
-          if (!liveSession) return;
-          const frameToSend = isTelecmiAiPlaybackActive()
-            ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: frameToSend.toString('base64'),
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        }
-      } catch {
-        // ignore non-audio metadata frames
-      }
-    });
-
-    telecmiWs.on('close', () => {
-      cleanupTelecmiBridge('completed');
-    });
-
-    telecmiWs.on('error', () => {
-      cleanupTelecmiBridge('failed');
-    });
   });
 
   // -------------------------------------------------------------------------
@@ -7472,6 +7475,113 @@ async function startServer() {
       }
     };
 
+    // Register WebSocket listeners BEFORE async CRM/voice-engine setup so Exotel/Smartflo
+    // `start` frames, early caller audio, and hangup events are never dropped on either
+    // Sarvam AI or Gemini Live calls.
+    sipWs.on('message', (data, isBinary) => {
+      if (isClosing) return;
+      try {
+        if (isBinary) {
+          const rawBuf = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data as ArrayBuffer);
+          noteInboundAudioPacket();
+          const pcm16k = sipFrameToPcm16k(rawBuf, codec);
+          sipRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamSipSession) {
+            const frameToSend = isSipAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamSipSession.sendPcm16k(frameToSend);
+            return;
+          }
+          if (!liveSession) return;
+          // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
+          const frameToSend = isSipAiPlaybackActive()
+            ? Buffer.alloc(pcm16k.length)
+            : pcm16k;
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: frameToSend.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+          return;
+        }
+
+        const parsed = JSON.parse(data.toString()) as {
+          event?: string;
+          stream_sid?: string;
+          streamSid?: string;
+          streamId?: string;
+          start?: { stream_sid?: string; streamSid?: string; streamId?: string };
+          media?: { payload?: string };
+          payload?: string;
+          audioContent?: string;
+        };
+        if (parsed.event === 'start') {
+          const sid =
+            parsed.stream_sid ||
+            parsed.streamSid ||
+            parsed.streamId ||
+            parsed.start?.stream_sid ||
+            parsed.start?.streamSid ||
+            parsed.start?.streamId;
+          if (sid) providerStreamSid = sid;
+          providerStreamReady = true;
+          return;
+        }
+        if (parsed.event === 'stop') {
+          cleanupSipBridge('completed');
+          return;
+        }
+        const b64 = parsed.media?.payload || parsed.payload || parsed.audioContent;
+        if (typeof b64 === 'string' && b64.length > 0) {
+          const rawBuf = Buffer.from(b64, 'base64');
+          noteInboundAudioPacket();
+          const pcm16k = sipFrameToPcm16k(rawBuf, codec);
+          sipRecorder.appendCallerPcm16k(pcm16k);
+          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
+          if (liveTakeover.isHumanControlled(callLog.id)) {
+            return;
+          }
+          if (sarvamSipSession) {
+            const frameToSend = isSipAiPlaybackActive()
+              ? Buffer.alloc(pcm16k.length)
+              : pcm16k;
+            sarvamSipSession.sendPcm16k(frameToSend);
+            return;
+          }
+          if (!liveSession) return;
+          const frameToSend = isSipAiPlaybackActive()
+            ? Buffer.alloc(pcm16k.length)
+            : pcm16k;
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: frameToSend.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        }
+      } catch {
+        // ignore non-audio control frames
+      }
+    });
+
+    sipWs.on('close', () => {
+      cleanupSipBridge('completed');
+    });
+
+    sipWs.on('error', () => {
+      cleanupSipBridge('failed');
+    });
+
     try {
       const ai = createGeminiClient();
       const functionDeclarations = buildFunctionDeclarations(
@@ -7662,8 +7772,7 @@ async function startServer() {
           });
           sarvamSipSession.speakGreeting(spokenGreeting);
         }
-        return;
-      }
+      } else {
 
       const liveConfig: Record<string, unknown> = {
         responseModalities: [Modality.AUDIO],
@@ -7869,6 +7978,11 @@ async function startServer() {
       'SIP Gemini Live connection'
       );
 
+      if (isClosing) {
+        cleanupSipBridge('completed');
+        return;
+      }
+
       if (agent.behavior?.speakFirstOnConnect) {
         // Shield the opening greeting from pickup line noise/ringback tail while it starts generating & playing
         sipAiSpeakingUntilMs = Date.now() + 1500;
@@ -7895,115 +8009,13 @@ async function startServer() {
         });
         sendLiveGreetingPrompt(liveSession, sipGreetingPrompt);
       }
+      }
     } catch (err) {
-      console.error('Failed to connect Gemini Live for SIP Trunk call:', err);
+      const engineLabel = agent.voiceEngine === 'sarvam' ? 'Sarvam AI' : 'Gemini Live';
+      console.error(`Failed to connect ${engineLabel} for SIP Trunk call:`, err);
       cleanupSipBridge('failed');
       return;
     }
-
-    sipWs.on('message', (data, isBinary) => {
-      if (isClosing) return;
-      try {
-        if (isBinary) {
-          const rawBuf = Buffer.isBuffer(data)
-            ? data
-            : Array.isArray(data)
-            ? Buffer.concat(data)
-            : Buffer.from(data as ArrayBuffer);
-          noteInboundAudioPacket();
-          const pcm16k = sipFrameToPcm16k(rawBuf, codec);
-          sipRecorder.appendCallerPcm16k(pcm16k);
-          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
-          if (liveTakeover.isHumanControlled(callLog.id)) {
-            return;
-          }
-          if (sarvamSipSession) {
-            const frameToSend = isSipAiPlaybackActive()
-              ? Buffer.alloc(pcm16k.length)
-              : pcm16k;
-            sarvamSipSession.sendPcm16k(frameToSend);
-            return;
-          }
-          if (!liveSession) return;
-          // Feed zero-filled silence frames while AI plays to keep Gemini VAD clock continuous without echo leakage
-          const frameToSend = isSipAiPlaybackActive()
-            ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: frameToSend.toString('base64'),
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-          return;
-        }
-
-        const parsed = JSON.parse(data.toString()) as {
-          event?: string;
-          stream_sid?: string;
-          streamSid?: string;
-          streamId?: string;
-          start?: { stream_sid?: string; streamSid?: string; streamId?: string };
-          media?: { payload?: string };
-          payload?: string;
-          audioContent?: string;
-        };
-        if (parsed.event === 'start') {
-          const sid =
-            parsed.stream_sid ||
-            parsed.streamSid ||
-            parsed.streamId ||
-            parsed.start?.stream_sid ||
-            parsed.start?.streamSid ||
-            parsed.start?.streamId;
-          if (sid) providerStreamSid = sid;
-          providerStreamReady = true;
-          return;
-        }
-        if (parsed.event === 'stop') {
-          cleanupSipBridge('completed');
-          return;
-        }
-        const b64 = parsed.media?.payload || parsed.payload || parsed.audioContent;
-        if (typeof b64 === 'string' && b64.length > 0) {
-          const rawBuf = Buffer.from(b64, 'base64');
-          noteInboundAudioPacket();
-          const pcm16k = sipFrameToPcm16k(rawBuf, codec);
-          sipRecorder.appendCallerPcm16k(pcm16k);
-          liveTakeover.forwardCallerAudio(callLog.id, pcm16k);
-          if (liveTakeover.isHumanControlled(callLog.id)) {
-            return;
-          }
-          if (sarvamSipSession) {
-            const frameToSend = isSipAiPlaybackActive()
-              ? Buffer.alloc(pcm16k.length)
-              : pcm16k;
-            sarvamSipSession.sendPcm16k(frameToSend);
-            return;
-          }
-          if (!liveSession) return;
-          const frameToSend = isSipAiPlaybackActive()
-            ? Buffer.alloc(pcm16k.length)
-            : pcm16k;
-          liveSession.sendRealtimeInput({
-            audio: {
-              data: frameToSend.toString('base64'),
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        }
-      } catch {
-        // ignore non-audio control frames
-      }
-    });
-
-    sipWs.on('close', () => {
-      cleanupSipBridge('completed');
-    });
-
-    sipWs.on('error', () => {
-      cleanupSipBridge('failed');
-    });
   });
 
   // 5. Vite Middleware in Dev / Static dist in Production
