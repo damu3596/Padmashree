@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Menu, Phone, PhoneOff } from 'lucide-react';
+import { Bell, BellOff, Check, Menu, Phone, PhoneOff } from 'lucide-react';
 import { AgentBuilderPanel } from './components/AgentBuilderPanel';
 import { CustomersSearchView } from './components/CustomersSearchView';
 import { SipTrunkPanel } from './components/SipTrunkPanel';
@@ -252,6 +252,9 @@ export default function App() {
   const [pricing, setPricing] = useState<PricingConfig>(loadStoredPricing);
   const [activeView, setActiveView] = useState<WorkspaceView>('operations');
   const [liveConcurrentCount, setLiveConcurrentCount] = useState(0);
+  const [opsStreamConnected, setOpsStreamConnected] = useState(false);
+  const [opsSoundAlerts, setOpsSoundAlerts] = useState(true);
+  const [opsIsRinging, setOpsIsRinging] = useState(false);
   const [focusedCallId, setFocusedCallId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'configure' | 'stage'>('configure');
@@ -650,7 +653,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-[#F8F9FA] text-[#0F172A]">
+    <div className="h-screen w-screen overflow-hidden flex bg-[#FAF8FF] text-[#191B23]">
       {/* Sidebar navigation */}
       <Sidebar
         agents={agents}
@@ -680,20 +683,20 @@ export default function App() {
 
       {/* Main studio column */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        {/* Top Bar Contract: Contextual Breadcrumb + Primary Actions */}
-        <header className="h-16 px-4 sm:px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Top Context Header */}
+        <header className="h-16 px-4 sm:px-6 bg-white border-b border-[#C3C5D7] flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-2 rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100 shrink-0"
+              className="lg:hidden inline-flex items-center justify-center w-9 h-9 -ml-2 rounded-lg border border-[#C3C5D7] text-[#434654] hover:bg-[#F3F3FE] shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
 
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-slate-500 whitespace-nowrap shrink-0">
+              <span className="text-[#434654] whitespace-nowrap shrink-0">
                 {activeView === 'operations'
                   ? 'Operations'
                   : activeView === 'leads'
@@ -708,10 +711,10 @@ export default function App() {
                   ? 'Admin'
                   : 'Workspace'}
               </span>
-              <span aria-hidden="true" className="text-slate-300 shrink-0">
+              <span aria-hidden="true" className="text-[#434654] shrink-0">
                 /
               </span>
-              <h1 className="font-semibold text-slate-900 truncate">
+              <h1 className="font-[family-name:var(--font-display)] text-[15px] font-semibold text-[#191B23] truncate">
                 {activeView === 'operations'
                   ? 'Live Operations'
                   : activeView === 'leads'
@@ -729,23 +732,76 @@ export default function App() {
                   : 'Call Recordings'}
               </h1>
               {activeView === 'studio' && (
-                <span className="hidden md:inline text-xs text-slate-400 truncate ml-1">
+                <span className="hidden md:inline text-xs text-[#434654] truncate ml-1">
                   · {selectedAgent.voice}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {activeView === 'operations' && (
+              <>
+                <span
+                  role="status"
+                  className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 ${
+                    opsStreamConnected
+                      ? 'bg-[#DCFCE7] text-[#14532D]'
+                      : 'bg-[#FEF3C7] text-[#78350F]'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      opsStreamConnected ? 'bg-[#15803D]' : 'bg-[#B45309]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  {opsStreamConnected ? 'Live Stream Connected' : 'Reconnecting...'}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setOpsSoundAlerts((v) => !v)}
+                  title={
+                    opsSoundAlerts
+                      ? 'Mute transfer ring alert'
+                      : 'Enable transfer ring alert'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg border transition-colors duration-120 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#003FB1] ${
+                    opsSoundAlerts
+                      ? 'bg-white text-[#191B23] border-[#C3C5D7] hover:bg-[#F3F3FE]'
+                      : 'bg-[#FEF3C7] text-[#78350F] border-[#B45309]/40 hover:bg-[#FEF3C7]/80'
+                  }`}
+                >
+                  {opsSoundAlerts ? (
+                    <Bell
+                      className={`w-[18px] h-[18px] shrink-0 ${
+                        opsIsRinging ? 'text-[#B45309] animate-bounce' : 'text-[#191B23]'
+                      }`}
+                    />
+                  ) : (
+                    <BellOff className="w-[18px] h-[18px] shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {opsSoundAlerts
+                      ? opsIsRinging
+                        ? 'Ringing...'
+                        : 'Ring On'
+                      : 'Ring Muted'}
+                  </span>
+                </button>
+              </>
+            )}
+
             {activeView === 'studio' && (
               <button
                 type="button"
                 onClick={handleManualSaveConfirm}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+                className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg border border-[#C3C5D7] bg-white text-[#191B23] hover:bg-[#F3F3FE] transition-colors duration-120 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#003FB1]"
               >
                 {savedNotice ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                    <Check className="w-4 h-4 text-[#15803D]" />
                     Saved
                   </>
                 ) : (
@@ -758,20 +814,20 @@ export default function App() {
               <button
                 type="button"
                 onClick={handlePrimaryCallAction}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors duration-120 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#003FB1] ${
                   isCallActive
-                    ? 'bg-[#DC2626] text-white hover:bg-[#B91C1C] focus-visible:outline-[#DC2626]'
-                    : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8] focus-visible:outline-[#2563EB]'
+                    ? 'bg-[#BA1A1A] text-white hover:bg-[#93000A]'
+                    : 'bg-[#1A56DB] text-white hover:bg-[#003FB1]'
                 }`}
               >
                 {isCallActive ? (
                   <>
-                    <PhoneOff className="w-3.5 h-3.5 shrink-0" />
+                    <PhoneOff className="w-[18px] h-[18px] shrink-0" />
                     End Call
                   </>
                 ) : (
                   <>
-                    <Phone className="w-3.5 h-3.5 shrink-0" />
+                    <Phone className="w-[18px] h-[18px] shrink-0" />
                     Test Live Call
                   </>
                 )}
@@ -845,6 +901,10 @@ export default function App() {
               setActiveView('studio');
             }}
             onActiveCallCountChange={setLiveConcurrentCount}
+            soundAlerts={opsSoundAlerts}
+            onToggleSoundAlerts={() => setOpsSoundAlerts((v) => !v)}
+            onStreamConnectedChange={setOpsStreamConnected}
+            onRingingChange={setOpsIsRinging}
           />
         ) : activeView === 'leads' ? (
           <LeadsEnquiriesView

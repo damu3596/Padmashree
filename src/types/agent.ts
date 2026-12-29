@@ -1,18 +1,6 @@
 export type VoiceName = 'Zephyr' | 'Kore' | 'Puck' | 'Charon' | 'Fenrir';
 
-export type VoiceEngineId = 'gemini-live' | 'sarvam';
-
-export type SarvamSpeaker =
-  | 'priya'
-  | 'kavitha'
-  | 'shruti'
-  | 'ritu'
-  | 'pooja'
-  | 'roopa'
-  | 'shubh'
-  | 'gokul'
-  | 'vijay'
-  | 'mani';
+export type VoiceEngineId = 'gemini-live';
 
 export type LiveModelId = 'gemini-3.8-live' | 'gemini-3.8-live-extended-thinking';
 
@@ -70,9 +58,6 @@ export interface VoiceAgent {
   avatarUrl?: string;
   voiceEngine?: VoiceEngineId;
   voice: VoiceName;
-  sarvamSpeaker?: SarvamSpeaker;
-  sarvamLanguageCode?: string;
-  sarvamPace?: number;
   model: LiveModelId;
   thinkingLevel: ThinkingLevelOption;
   openingGreeting: string;

@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import { FormEvent, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -21,108 +21,17 @@ import {
   CallSessionRecord,
   CustomerLead,
   LiveModelId,
-  SarvamSpeaker,
   ThinkingLevelOption,
   ToolParameter,
   ToolWebhookBodyFormat,
   ToolWebhookMethod,
   VoiceAgent,
-  VoiceEngineId,
   VoiceName,
 } from '../types/agent';
 import { AgentAutomationsTab } from './AgentAutomationsTab';
 import { AgentKnowledgeTab } from './AgentKnowledgeTab';
 
 type BuilderTab = 'persona' | 'voice' | 'tools' | 'knowledge' | 'automations';
-
-const SARVAM_SPEAKERS: Array<{
-  id: SarvamSpeaker;
-  label: string;
-  gender: 'Female' | 'Male';
-  note: string;
-  sampleLine: string;
-}> = [
-  {
-    id: 'priya',
-    label: 'Priya',
-    gender: 'Female',
-    note: 'Warm conversational Indian voice',
-    sampleLine: 'வணக்கம்! ஸ்ரீ பத்மாவதி பிரஸ்ஸில் இருந்து பிரியா பேசுறேன். உங்களுக்கு என்ன உதவி வேணும்?',
-  },
-  {
-    id: 'kavitha',
-    label: 'Kavitha',
-    gender: 'Female',
-    note: 'Natural clear South Indian tone',
-    sampleLine: 'வணக்கம்! நான் கவிதா. உங்களுக்கு பிரிண்டிங் கொட்டேஷன் பத்தி விவரம் சொல்லட்டுமா?',
-  },
-  {
-    id: 'shruti',
-    label: 'Shruti',
-    gender: 'Female',
-    note: 'Polite customer-support voice',
-    sampleLine: 'வணக்கம்! உங்க ஆர்டர் ஸ்டேட்டஸ் தெரிஞ்சுக்க போன் நம்பர் சொல்லுங்க.',
-  },
-  {
-    id: 'ritu',
-    label: 'Ritu',
-    gender: 'Female',
-    note: 'Crisp reception and enquiry voice',
-    sampleLine: 'வணக்கம்! கால் பண்ணினதுக்கு நன்றி. எப்படி உதவலாம்?',
-  },
-  {
-    id: 'pooja',
-    label: 'Pooja',
-    gender: 'Female',
-    note: 'Soft friendly assistant voice',
-    sampleLine: 'வணக்கம்! எத்தனை கார்டு பிரிண்ட் பண்ணணும்னு சொல்லுங்க.',
-  },
-  {
-    id: 'roopa',
-    label: 'Roopa',
-    gender: 'Female',
-    note: 'Measured formal tone',
-    sampleLine: 'வணக்கம்! உங்க தேவையைச் சொன்னா உடனே ரேட் சொல்றேன்.',
-  },
-  {
-    id: 'gokul',
-    label: 'Gokul',
-    gender: 'Male',
-    note: 'Natural South Indian male tone',
-    sampleLine: 'வணக்கம்! ஸ்ரீ பத்மாவதி பிரஸ்ஸில் இருந்து கோகுல் பேசுறேன்.',
-  },
-  {
-    id: 'vijay',
-    label: 'Vijay',
-    gender: 'Male',
-    note: 'Clear sales and support voice',
-    sampleLine: 'வணக்கம்! என்ன பிரிண்டிங் ஒர்க் வேணும்னு சொல்லுங்க சார்.',
-  },
-  {
-    id: 'mani',
-    label: 'Mani',
-    gender: 'Male',
-    note: 'Friendly everyday male voice',
-    sampleLine: 'வணக்கம்! உங்களுக்கு உடனே கொட்டேஷன் ரெடி பண்ணித் தரேன்.',
-  },
-  {
-    id: 'shubh',
-    label: 'Shubh',
-    gender: 'Male',
-    note: 'Balanced multilingual voice',
-    sampleLine: 'வணக்கம்! நான் ஷுப். உங்களுக்கு எப்படி உதவலாம்?',
-  },
-];
-
-const SARVAM_LANGUAGES: Array<{ code: string; label: string }> = [
-  { code: 'ta-IN', label: 'Tamil (ta-IN)' },
-  { code: 'en-IN', label: 'English - India (en-IN)' },
-  { code: 'hi-IN', label: 'Hindi (hi-IN)' },
-  { code: 'te-IN', label: 'Telugu (te-IN)' },
-  { code: 'kn-IN', label: 'Kannada (kn-IN)' },
-  { code: 'ml-IN', label: 'Malayalam (ml-IN)' },
-  { code: 'auto', label: 'Auto-detect' },
-];
 
 interface AgentBuilderPanelProps {
   agent: VoiceAgent;
@@ -163,25 +72,7 @@ export function AgentBuilderPanel({
   const [loadingVoice, setLoadingVoice] = useState<string | null>(null);
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [sarvamConfigured, setSarvamConfigured] = useState<boolean | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/voice-engines/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data && typeof data.sarvamConfigured === 'boolean') {
-          setSarvamConfigured(data.sarvamConfigured);
-        }
-      })
-      .catch(() => {
-        if (active) setSarvamConfigured(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Custom tool form state
   const [showCustomToolForm, setShowCustomToolForm] = useState(false);
@@ -327,63 +218,6 @@ export function AgentBuilderPanel({
     } catch (err) {
       setPreviewError(
         err instanceof Error ? err.message : 'Voice preview request failed.'
-      );
-      setPlayingVoice(null);
-    } finally {
-      setLoadingVoice(null);
-    }
-  };
-
-  const handlePreviewSarvamVoice = async (speaker: SarvamSpeaker, fallbackLine: string) => {
-    const key = `sarvam:${speaker}`;
-    if (playingVoice === key) {
-      stopVoicePreview();
-      return;
-    }
-    stopVoicePreview();
-    setPreviewError(null);
-    setLoadingVoice(key);
-
-    try {
-      const hasTamil = /[\u0B80-\u0BFF]/.test(agent.openingGreeting || '');
-      const selectedLang = agent.sarvamLanguageCode || 'ta-IN';
-      const previewText =
-        agent.openingGreeting.trim().length > 8
-          ? agent.openingGreeting.trim().slice(0, 260)
-          : fallbackLine;
-
-      const res = await fetch('/api/voice/preview-sarvam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          speaker,
-          text: previewText,
-          languageCode: selectedLang,
-          pace: agent.sarvamPace ?? 1.0,
-          tamilOnly: selectedLang === 'ta-IN' || hasTamil,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not synthesize Sarvam voice preview.');
-      }
-
-      const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
-      audioRef.current = audio;
-      setPlayingVoice(key);
-      audio.onended = () => {
-        setPlayingVoice(null);
-        audioRef.current = null;
-      };
-      audio.onerror = () => {
-        setPlayingVoice(null);
-        audioRef.current = null;
-        setPreviewError('Audio playback failed in this browser.');
-      };
-      await audio.play();
-    } catch (err) {
-      setPreviewError(
-        err instanceof Error ? err.message : 'Sarvam voice preview request failed.'
       );
       setPlayingVoice(null);
     } finally {
@@ -1024,260 +858,6 @@ export function AgentBuilderPanel({
           {/* TAB 2: VOICE & MODEL */}
           {activeTab === 'voice' && (
             <>
-              {/* Engine Provider Switcher */}
-              <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Voice Engine Provider
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Use native Gemini Live audio or Sarvam AI streaming STT/TTS tuned for Indian languages and Tamil telephony.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {(
-                    [
-                      {
-                        id: 'gemini-live' as VoiceEngineId,
-                        title: 'Gemini Live',
-                        meta: 'Native speech-to-speech',
-                        desc: 'Ultra-low latency single-stream voice with built-in reasoning and tool calling.',
-                      },
-                      {
-                        id: 'sarvam' as VoiceEngineId,
-                        title: 'Sarvam AI (Saaras v4 + Bulbul v3)',
-                        meta: 'Indian speech pipeline',
-                        desc: 'Dedicated Tamil & Indian-accent STT, fast tool-calling turn logic, and Bulbul v3 voices.',
-                      },
-                    ]
-                  ).map((engineOption) => {
-                    const currentEngine: VoiceEngineId = agent.voiceEngine || 'gemini-live';
-                    const active = currentEngine === engineOption.id;
-                    return (
-                      <button
-                        key={engineOption.id}
-                        type="button"
-                        disabled={isCallActive}
-                        onClick={() => {
-                          stopVoicePreview();
-                          setPreviewError(null);
-                          onChange({
-                            ...agent,
-                            voiceEngine: engineOption.id,
-                            sarvamSpeaker: agent.sarvamSpeaker || 'priya',
-                            sarvamLanguageCode: agent.sarvamLanguageCode || 'ta-IN',
-                            sarvamPace: agent.sarvamPace ?? 1.0,
-                            updatedAt: new Date().toISOString(),
-                          });
-                        }}
-                        className={`text-left p-4 rounded-lg border transition-colors disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] ${
-                          active
-                            ? 'border-[#2563EB] bg-[#2563EB]/[0.03]'
-                            : 'border-slate-200 bg-white hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="text-sm font-semibold text-slate-900">
-                          {engineOption.title}
-                        </div>
-                        <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                          {engineOption.meta}
-                        </div>
-                        <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                          {engineOption.desc}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {(agent.voiceEngine || 'gemini-live') === 'sarvam' && sarvamConfigured === false && (
-                  <div
-                    role="status"
-                    className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900"
-                  >
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <span>
-                      <span className="font-mono font-semibold">SARVAM_API_KEY</span> is not configured on the server yet. Add it to your server environment variables (<span className="font-mono">.env</span> / Secrets) and restart before placing calls or playing previews.
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {(agent.voiceEngine || 'gemini-live') === 'sarvam' ? (
-                <>
-                  {/* Sarvam Language & Pace */}
-                  <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        Sarvam Speech Settings
-                      </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Configure transcription language and Bulbul v3 speaking speed for web, TeleCMI, and SIP calls.
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                      <div className="space-y-1.5">
-                        <label
-                          htmlFor="sarvam-language-select"
-                          className="block text-xs font-medium text-slate-700"
-                        >
-                          Primary Language
-                        </label>
-                        <select
-                          id="sarvam-language-select"
-                          disabled={isCallActive}
-                          value={agent.sarvamLanguageCode || 'ta-IN'}
-                          onChange={(e) => updateField('sarvamLanguageCode', e.target.value)}
-                          className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-[#2563EB] disabled:opacity-60"
-                        >
-                          {SARVAM_LANGUAGES.map((lang) => (
-                            <option key={lang.code} value={lang.code}>
-                              {lang.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <label
-                            htmlFor="sarvam-pace-slider"
-                            className="block text-xs font-medium text-slate-700"
-                          >
-                            Speaking Pace
-                          </label>
-                          <span className="text-xs font-mono text-slate-600 tabular-nums">
-                            {(agent.sarvamPace ?? 1.0).toFixed(2)}x
-                          </span>
-                        </div>
-                        <input
-                          id="sarvam-pace-slider"
-                          type="range"
-                          min={0.75}
-                          max={1.4}
-                          step={0.05}
-                          disabled={isCallActive}
-                          value={agent.sarvamPace ?? 1.0}
-                          onChange={(e) => updateField('sarvamPace', Number(e.target.value))}
-                          className="w-full accent-[#2563EB] disabled:opacity-60 mt-2"
-                        />
-                        <div className="flex justify-between text-[11px] text-slate-400">
-                          <span>Slower (0.75x)</span>
-                          <span>Normal (1.00x)</span>
-                          <span>Faster (1.40x)</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Sarvam Speaker Selection */}
-                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900">
-                          Bulbul v3 Voice Selection
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Choose a Sarvam speaker and preview how your agent&apos;s greeting sounds.
-                        </p>
-                      </div>
-                    </div>
-
-                    {previewError && (
-                      <div
-                        role="alert"
-                        className="mx-6 mt-4 flex items-center gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800"
-                      >
-                        <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0" />
-                        <span>{previewError}</span>
-                      </div>
-                    )}
-
-                    <div className="divide-y divide-slate-200">
-                      {SARVAM_SPEAKERS.map((speaker) => {
-                        const selectedSpeaker = agent.sarvamSpeaker || 'priya';
-                        const isSelected = selectedSpeaker === speaker.id;
-                        const previewKey = `sarvam:${speaker.id}`;
-                        const isLoading = loadingVoice === previewKey;
-                        const isPlaying = playingVoice === previewKey;
-
-                        return (
-                          <div
-                            key={speaker.id}
-                            className={`px-6 py-4 flex items-center justify-between gap-4 transition-colors ${
-                              isSelected ? 'bg-[#F8FAFC]' : 'bg-white hover:bg-slate-50/70'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              disabled={isCallActive}
-                              onClick={() => updateField('sarvamSpeaker', speaker.id)}
-                              className="flex-1 text-left flex items-start gap-3.5 min-w-0 disabled:cursor-not-allowed"
-                            >
-                              <span
-                                className={`mt-1 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                                  isSelected
-                                    ? 'border-[#2563EB] bg-[#2563EB]'
-                                    : 'border-slate-300 bg-white'
-                                }`}
-                              >
-                                {isSelected && (
-                                  <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                                )}
-                              </span>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2 text-sm">
-                                  <span className="font-semibold text-slate-900">
-                                    {speaker.label}
-                                  </span>
-                                  <span aria-hidden="true" className="text-slate-300">
-                                    ·
-                                  </span>
-                                  <span className="text-xs text-slate-600">
-                                    {speaker.gender}
-                                  </span>
-                                </div>
-                                <p className="text-xs text-slate-500 mt-0.5">
-                                  {speaker.note}
-                                </p>
-                              </div>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handlePreviewSarvamVoice(speaker.id, speaker.sampleLine)
-                              }
-                              disabled={loadingVoice !== null && !isLoading}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
-                            >
-                              {isLoading ? (
-                                <>
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  Synthesizing
-                                </>
-                              ) : isPlaying ? (
-                                <>
-                                  <Square className="w-3 h-3 fill-current" />
-                                  Stop
-                                </>
-                              ) : (
-                                <>
-                                  <Play className="w-3 h-3 fill-current" />
-                                  Preview
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <>
                   <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                     <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
                       <div>
@@ -1466,8 +1046,6 @@ export function AgentBuilderPanel({
                       </div>
                     )}
                   </div>
-                </>
-              )}
             </>
           )}
 

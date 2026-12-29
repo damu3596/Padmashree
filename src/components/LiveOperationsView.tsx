@@ -1,8 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight,
-  Bell,
-  BellOff,
   Ear,
   Grid3X3,
   Headphones,
@@ -13,8 +10,10 @@ import {
   PhoneIncoming,
   PhoneOff,
   PhoneOutgoing,
+  Play,
   RefreshCw,
-  ShieldCheck,
+  Shield,
+  SlidersHorizontal,
   UserSearch,
   Volume2,
   VolumeX,
@@ -69,6 +68,10 @@ interface LiveOperationsViewProps {
   onOpenRecording: (callId: string) => void;
   onSelectAgentInStudio: (agentId: string) => void;
   onActiveCallCountChange?: (count: number) => void;
+  soundAlerts?: boolean;
+  onToggleSoundAlerts?: () => void;
+  onStreamConnectedChange?: (connected: boolean) => void;
+  onRingingChange?: (ringing: boolean) => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -99,6 +102,26 @@ function getActivityText(activity: ActiveCallSnapshot['activity']): string {
   return 'Listening';
 }
 
+function deriveCallOutcome(call: CallSessionRecord): {
+  label: string;
+  tone: 'success' | 'secondary' | 'neutral';
+} {
+  const raw = `${call.overview?.outcome ?? ''} ${call.overview?.headline ?? ''} ${call.overview?.summary ?? ''}`.toLowerCase();
+  if (/wrong\s*number|mistaken/.test(raw)) {
+    return { label: 'Wrong Number', tone: 'neutral' };
+  }
+  if (/quote\s*sent|quotation\s*(sent|provided|shared|given)|price\s*quoted/.test(raw)) {
+    return { label: 'Quote Sent', tone: 'success' };
+  }
+  if (/lead|qualif|inquir|enquir|book|order|interest|follow/.test(raw)) {
+    return { label: 'Lead Qualified', tone: 'secondary' };
+  }
+  if (call.overviewStatus === 'pending' && !call.overview) {
+    return { label: 'Pending', tone: 'neutral' };
+  }
+  return { label: 'Completed', tone: 'neutral' };
+}
+
 export function LiveOperationsView({
   agents,
   recordedCalls,
@@ -115,24 +138,27 @@ export function LiveOperationsView({
   onOpenRecording,
   onSelectAgentInStudio,
   onActiveCallCountChange,
+  soundAlerts: soundAlertsProp,
+  onStreamConnectedChange,
+  onRingingChange,
 }: LiveOperationsViewProps) {
   const [snapshot, setSnapshot] = useState<OperationsSnapshot | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [chartMode, setChartMode] = useState<'concurrent' | 'hourly'>('concurrent');
-  const [hoveredConcurrentIdx, setHoveredConcurrentIdx] = useState<number | null>(
-    null
-  );
+  const [chartMode, setChartMode] = useState<'hourly' | 'concurrent'>('hourly');
+  const [hoveredConcurrentIdx, setHoveredConcurrentIdx] = useState<number | null>(null);
   const [hoveredHourIdx, setHoveredHourIdx] = useState<number | null>(null);
-  const [operatorName, setOperatorName] = useState<string>(() => {
+  const [operatorName] = useState<string>(() => {
     try {
       return localStorage.getItem('cadence_operator_name') || 'Staff';
     } catch {
       return 'Staff';
     }
   });
-  const [soundAlerts, setSoundAlerts] = useState(true);
+  const [localSoundAlerts] = useState(true);
+  const soundAlerts = soundAlertsProp ?? localSoundAlerts;
+
   const [softphoneSession, setSoftphoneSession] = useState<{
     call: ActiveCallSnapshot;
     mode: SoftphoneSessionMode;
@@ -141,7 +167,6 @@ export function LiveOperationsView({
   const [dialpadOpen, setDialpadOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'fallback' | 'access' | null>(null);
   const [authStatusLocal, setAuthStatusLocal] = useState<OperatorAuthStatus | null>(null);
-  // Kept strictly in React memory (never persisted to localStorage/sessionStorage)
   const [authTokenLocal, setAuthTokenLocal] = useState<string | null>(null);
   const [operatorSessionLocal, setOperatorSessionLocal] = useState<OperatorSessionInfo | null>(null);
 
@@ -175,6 +200,10 @@ export function LiveOperationsView({
     >
   >({});
   const baseTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : 'Cadence');
+
+  useEffect(() => {
+    onStreamConnectedChange?.(streamConnected);
+  }, [streamConnected, onStreamConnectedChange]);
 
   const fetchLiveCallCrm = useCallback(
     async (call: ActiveCallSnapshot) => {
@@ -290,6 +319,7 @@ export function LiveOperationsView({
   );
 
   const fetchSnapshot = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await fetch('/api/operations/live');
       if (res.ok) {
@@ -334,7 +364,6 @@ export function LiveOperationsView({
     callback();
   };
 
-  // Connect to real-time /ws/ops stream with automatic reconnect
   useEffect(() => {
     let unmounted = false;
     void fetchSnapshot();
@@ -388,7 +417,6 @@ export function LiveOperationsView({
     };
   }, [fetchSnapshot]);
 
-  // Live 1-second clock tick for real-time call durations & burn rate
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
@@ -402,7 +430,6 @@ export function LiveOperationsView({
     [activeCalls]
   );
 
-  // Attach one-time user-gesture audio unlock so incoming calls can ring clearly
   useEffect(() => {
     attachAudioUnlockListener();
     return () => {
@@ -410,7 +437,6 @@ export function LiveOperationsView({
     };
   }, []);
 
-  // Clean up silenced IDs once those transfer calls are answered or ended
   useEffect(() => {
     const activeTransferIds = new Set(transferRequests.map((c) => c.id));
     setSilencedTransferIds((prev) => {
@@ -431,16 +457,15 @@ export function LiveOperationsView({
 
   const isRinging = soundAlerts && unacknowledgedTransfers.length > 0;
 
-  // Continuous looping telephone ringtone until operator accepts, silences, or call ends
   useEffect(() => {
+    onRingingChange?.(isRinging);
     if (isRinging) {
       startLoopingRingtone();
     } else {
       stopLoopingRingtone();
     }
-  }, [isRinging]);
+  }, [isRinging, onRingingChange]);
 
-  // Flash browser tab title while a transfer is ringing so staff notice in other tabs
   useEffect(() => {
     if (unacknowledgedTransfers.length === 0) {
       document.title = baseTitleRef.current;
@@ -471,15 +496,6 @@ export function LiveOperationsView({
     setSilencedTransferIds([]);
   };
 
-  const handleOperatorNameChange = (value: string) => {
-    setOperatorName(value);
-    try {
-      localStorage.setItem('cadence_operator_name', value);
-    } catch {
-      // ignore storage failure
-    }
-  };
-
   const handleQuickHangUp = (callId: string) => {
     if (authStatus?.authRequired && !authToken) {
       setSettingsTab('access');
@@ -507,29 +523,15 @@ export function LiveOperationsView({
     onActiveCallCountChange?.(activeCalls.length);
   }, [activeCalls.length, onActiveCallCountChange]);
 
-  // Active calls enriched with real-time ticking duration & live INR spend
   const activeCallMetrics = useMemo(() => {
     return activeCalls.map((call) => {
       const startMs = new Date(call.startedAt).getTime();
-      const durationSeconds = Math.max(
-        1,
-        Math.floor((nowMs - startMs) / 1000)
-      );
-      const cost = calculateCallCost(
-        call.usage,
-        durationSeconds,
-        call.channel,
-        pricing
-      );
-      return {
-        call,
-        durationSeconds,
-        cost,
-      };
+      const durationSeconds = Math.max(1, Math.floor((nowMs - startMs) / 1000));
+      const cost = calculateCallCost(call.usage, durationSeconds, call.channel, pricing);
+      return { call, durationSeconds, cost };
     });
   }, [activeCalls, nowMs, pricing]);
 
-  // Aggregate real-time operational spend & throughput (active + completed)
   const opsSummary = useMemo(() => {
     const activeIds = new Set(activeCalls.map((c) => c.id));
     const completedCalls = recordedCalls.filter((c) => !activeIds.has(c.id));
@@ -589,7 +591,6 @@ export function LiveOperationsView({
         ? Math.round((completedDuration + liveDuration) / totalCallsAll)
         : 0;
 
-    // Live burn rate (INR / min summed across all active concurrent calls)
     const burnRateInrPerMin = activeCallMetrics.reduce((acc, item) => {
       if (item.durationSeconds <= 0) return acc;
       const minutes = Math.max(5, item.durationSeconds) / 60;
@@ -616,7 +617,6 @@ export function LiveOperationsView({
     };
   }, [activeCallMetrics, activeCalls, pricing, recordedCalls, snapshot?.peakConcurrent]);
 
-  // Per-agent fleet metrics (active + historical calls & spend)
   const agentFleet = useMemo(() => {
     const activeByAgent = new Map<string, ActiveCallSnapshot[]>();
     for (const c of activeCalls) {
@@ -637,17 +637,12 @@ export function LiveOperationsView({
       let tokens = 0;
       for (const c of historyForAgent) {
         const ch = c.channel === 'telecmi' ? 'telecmi' : 'web';
-        spendInr += calculateCallCost(c.usage, c.durationSeconds, ch, pricing)
-          .totalCostInr;
+        spendInr += calculateCallCost(c.usage, c.durationSeconds, ch, pricing).totalCostInr;
         tokens += c.usage?.totalTokens ?? 0;
       }
       for (const ac of currentActive) {
-        const dur = Math.max(
-          1,
-          Math.floor((nowMs - new Date(ac.startedAt).getTime()) / 1000)
-        );
-        spendInr += calculateCallCost(ac.usage, dur, ac.channel, pricing)
-          .totalCostInr;
+        const dur = Math.max(1, Math.floor((nowMs - new Date(ac.startedAt).getTime()) / 1000));
+        spendInr += calculateCallCost(ac.usage, dur, ac.channel, pricing).totalCostInr;
         tokens += ac.usage.totalTokens;
       }
 
@@ -664,7 +659,6 @@ export function LiveOperationsView({
     });
   }, [activeCalls, agents, nowMs, pricing, recordedCalls, snapshot?.boundInboundAgentId]);
 
-  // Build 24-hour hourly traffic & INR spend buckets from real calls
   const hourlyBuckets = useMemo(() => {
     const now = new Date(nowMs);
     const currentHourStart = new Date(
@@ -683,10 +677,7 @@ export function LiveOperationsView({
       return {
         hourMs: bucketMs,
         label: d.toLocaleTimeString([], { hour: '2-digit', hour12: false }),
-        fullLabel: d.toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
+        fullLabel: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         webCalls: 0,
         telecmiCalls: 0,
         totalCalls: 0,
@@ -706,18 +697,14 @@ export function LiveOperationsView({
     ) => {
       const startMs = new Date(startedAt).getTime();
       if (startMs < oldestMs) return;
-      const idx = Math.min(
-        23,
-        Math.max(0, Math.floor((startMs - oldestMs) / (3600 * 1000)))
-      );
+      const idx = Math.min(23, Math.max(0, Math.floor((startMs - oldestMs) / (3600 * 1000))));
       const b = buckets[idx];
       if (!b) return;
       if (channel === 'telecmi') b.telecmiCalls += 1;
       else b.webCalls += 1;
       b.totalCalls += 1;
       b.tokens += usage?.totalTokens ?? 0;
-      b.spendInr += calculateCallCost(usage, durationSeconds, channel, pricing)
-        .totalCostInr;
+      b.spendInr += calculateCallCost(usage, durationSeconds, channel, pricing).totalCostInr;
     };
 
     for (const c of recordedCalls) {
@@ -742,7 +729,6 @@ export function LiveOperationsView({
     return buckets;
   }, [activeCallMetrics, activeCalls, nowMs, pricing, recordedCalls]);
 
-  // SVG chart geometry for Live Concurrent Call Traffic (10-minute rolling series)
   const trafficSeries = snapshot?.trafficSeries ?? [];
   const maxConcurrentY = useMemo(() => {
     let maxVal = 2;
@@ -753,7 +739,7 @@ export function LiveOperationsView({
   }, [trafficSeries]);
 
   const maxHourlyCalls = useMemo(() => {
-    let maxVal = 2;
+    let maxVal = 1;
     for (const b of hourlyBuckets) {
       if (b.totalCalls > maxVal) maxVal = b.totalCalls;
     }
@@ -768,61 +754,42 @@ export function LiveOperationsView({
 
   const hoveredConcurrent =
     hoveredConcurrentIdx !== null ? trafficSeries[hoveredConcurrentIdx] : null;
-  const hoveredHour =
-    hoveredHourIdx !== null ? hourlyBuckets[hoveredHourIdx] : null;
+  const hoveredHour = hoveredHourIdx !== null ? hourlyBuckets[hoveredHourIdx] : null;
+
+  // Compact display window for bar chart: show last 8 hours if earlier hours are all empty,
+  // or full 24h distribution when calls exist earlier in the day.
+  const chartBuckets = useMemo(() => {
+    const hasEarlyActivity = hourlyBuckets.slice(0, 16).some((b) => b.totalCalls > 0);
+    return hasEarlyActivity ? hourlyBuckets : hourlyBuckets.slice(-12);
+  }, [hourlyBuckets]);
+
+  const primaryAgentLabel =
+    snapshot?.boundInboundAgentName ?? agents[0]?.name ?? 'Unassigned';
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#F8F9FA]">
-      <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-6">
-        {/* Operational Header */}
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-lg font-semibold text-slate-900">
-                Live Operations
-              </h2>
-              <span aria-hidden="true" className="text-slate-300">
-                ·
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    streamConnected ? 'bg-[#16A34A]' : 'bg-[#D97706]'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className={streamConnected ? 'text-[#16A34A] font-medium' : 'text-[#D97706] font-medium'}>
-                  {streamConnected ? 'Live stream connected' : 'Reconnecting stream...'}
-                </span>
-              </span>
-            </div>
-            <p className="text-sm text-slate-500 mt-0.5">
-              Real-time overview of concurrent voice traffic, active agents, and live spend in Indian Rupees (INR).
+    <div className="flex-1 overflow-y-auto bg-[#FAF8FF]">
+      <div className="max-w-[1360px] w-full mx-auto px-6 py-6 flex flex-col gap-6">
+        {/* Page Intro & Compact Quick Utilities */}
+        <section className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="flex flex-col gap-1">
+            <h2 className="font-[family-name:var(--font-display)] text-[28px] leading-[36px] tracking-[-0.3px] font-semibold text-[#191B23]">
+              Live Operations
+            </h2>
+            <p className="text-sm text-[#434654]">
+              Real-time overview of active calls, agent availability, customer inquiries, and today&apos;s INR spend.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-600">
-              <Headphones className="w-3.5 h-3.5 text-slate-400" />
-              <input
-                type="text"
-                aria-label="Operator display name"
-                value={effectiveOperatorName}
-                disabled={Boolean(operatorSession)}
-                onChange={(e) => handleOperatorNameChange(e.target.value)}
-                placeholder="Your name"
-                maxLength={40}
-                className="w-24 text-xs text-slate-900 font-medium focus:outline-none bg-transparent disabled:text-slate-700"
-              />
-            </label>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setDialpadOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#C3C5D7] text-[#434654] hover:text-[#191B23] hover:bg-[#F3F3FE] text-xs font-medium transition-colors duration-120 whitespace-nowrap"
             >
-              <Grid3X3 className="w-3.5 h-3.5 text-[#2563EB]" />
+              <Grid3X3 className="w-4 h-4 shrink-0" />
               Dialpad
             </button>
+
             <button
               type="button"
               onClick={() => {
@@ -834,113 +801,94 @@ export function LiveOperationsView({
                   );
                 }
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors duration-120 whitespace-nowrap ${
                 authStatus?.authRequired && !operatorSession
-                  ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  ? 'border-[#B45309]/50 bg-[#FEF3C7] text-[#78350F] hover:bg-[#FEF3C7]/80'
+                  : 'border-[#C3C5D7] bg-white text-[#434654] hover:text-[#191B23] hover:bg-[#F3F3FE]'
               }`}
             >
               {authStatus?.authRequired && !operatorSession ? (
                 <>
-                  <Lock className="w-3.5 h-3.5" />
+                  <Lock className="w-4 h-4 shrink-0" />
                   Staff Sign In
                 </>
               ) : (
                 <>
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  <Shield className="w-4 h-4 shrink-0" />
                   Fallback &amp; Access
                 </>
               )}
             </button>
+
             <button
               type="button"
-              onClick={() => setSoundAlerts((v) => !v)}
-              title={soundAlerts ? 'Mute transfer ring alert' : 'Enable transfer ring alert'}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                soundAlerts
-                  ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-              }`}
+              onClick={onOpenBilling}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#C3C5D7] text-[#434654] hover:text-[#191B23] hover:bg-[#F3F3FE] text-xs font-medium transition-colors duration-120 whitespace-nowrap"
             >
-              {soundAlerts ? (
-                <Bell className={`w-3.5 h-3.5 text-[#2563EB] ${isRinging ? 'animate-bounce' : ''}`} />
-              ) : (
-                <BellOff className="w-3.5 h-3.5" />
-              )}
-              {soundAlerts ? (isRinging ? 'Ringing...' : 'Ring On') : 'Ring Off'}
+              <SlidersHorizontal className="w-4 h-4 shrink-0" />
+              Billing &amp; Rates
             </button>
+
             {soundAlerts && (
               <button
                 type="button"
                 onClick={() => playRingtonePreview()}
-                title="Test ringtone sound"
-                className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+                title="Preview incoming transfer ringtone"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-[#C3C5D7] text-[#434654] hover:text-[#191B23] hover:bg-[#F3F3FE] text-xs font-medium transition-colors duration-120 whitespace-nowrap"
               >
-                <Volume2 className="w-3.5 h-3.5" />
-                Test
+                <Volume2 className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Test Ring</span>
               </button>
             )}
+
             <button
               type="button"
               onClick={() => void fetchSnapshot()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              aria-label="Sync live operations"
+              title="Sync live operations"
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-white border border-[#C3C5D7] text-[#434654] hover:text-[#191B23] hover:bg-[#F3F3FE] transition-colors duration-120"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Sync
-            </button>
-            <button
-              type="button"
-              onClick={onOpenBilling}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-            >
-              Billing &amp; Rates
-            </button>
-            <button
-              type="button"
-              onClick={() => onStartQuickCall()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Phone className="w-3.5 h-3.5" />
-              Start Live Call
             </button>
           </div>
-        </div>
+        </section>
 
         {/* Active Browser Softphone / Silent Listen-In Console */}
-        {softphoneSession && (() => {
-          const liveMatch = snapshot?.activeCalls.find(
-            (c) => c.id === softphoneSession.call.id
-          );
-          const effectiveSoftphoneCrm =
-            liveMatch?.crmInfo ??
-            fetchedCrmByCall[softphoneSession.call.id]?.crmInfo ??
-            softphoneSession.call.crmInfo ??
-            null;
-          return (
-            <OperatorSoftphoneDock
-              callId={softphoneSession.call.id}
-              initialMode={softphoneSession.mode}
-              operatorName={effectiveOperatorName}
-              authToken={authToken}
-              initialCallerPhone={
-                softphoneSession.call.direction === 'outbound'
-                  ? softphoneSession.call.to
-                  : softphoneSession.call.from
-              }
-              initialCallerName={
-                effectiveSoftphoneCrm?.name ||
-                liveMatch?.callerName ||
-                softphoneSession.call.callerName
-              }
-              initialAgentName={softphoneSession.call.agentName}
-              initialReason={softphoneSession.call.transferReason}
-              initialDepartment={softphoneSession.call.transferDepartment}
-              liveCrmInfo={effectiveSoftphoneCrm}
-              onRequireAuth={() => setSettingsTab('access')}
-              onClose={() => setSoftphoneSession(null)}
-            />
-          );
-        })()}
+        {softphoneSession &&
+          (() => {
+            const liveMatch = snapshot?.activeCalls.find(
+              (c) => c.id === softphoneSession.call.id
+            );
+            const effectiveSoftphoneCrm =
+              liveMatch?.crmInfo ??
+              fetchedCrmByCall[softphoneSession.call.id]?.crmInfo ??
+              softphoneSession.call.crmInfo ??
+              null;
+            return (
+              <OperatorSoftphoneDock
+                callId={softphoneSession.call.id}
+                initialMode={softphoneSession.mode}
+                operatorName={effectiveOperatorName}
+                authToken={authToken}
+                initialCallerPhone={
+                  softphoneSession.call.direction === 'outbound'
+                    ? softphoneSession.call.to
+                    : softphoneSession.call.from
+                }
+                initialCallerName={
+                  effectiveSoftphoneCrm?.name ||
+                  liveMatch?.callerName ||
+                  softphoneSession.call.callerName
+                }
+                initialAgentName={softphoneSession.call.agentName}
+                initialReason={softphoneSession.call.transferReason}
+                initialDepartment={softphoneSession.call.transferDepartment}
+                liveCrmInfo={effectiveSoftphoneCrm}
+                onRequireAuth={() => setSettingsTab('access')}
+                onClose={() => setSoftphoneSession(null)}
+              />
+            );
+          })()}
 
         {/* Web Dialpad Modal */}
         {dialpadOpen && (
@@ -972,32 +920,28 @@ export function LiveOperationsView({
         {transferRequests.length > 0 && (
           <section
             aria-label="Incoming transfer requests"
-            className="bg-amber-50 border border-amber-300 rounded-lg overflow-hidden"
+            className="bg-[#FEF3C7] border border-[#B45309]/40 rounded-xl overflow-hidden"
           >
-            <div
-              className={`px-6 py-3 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3 ${
-                isRinging ? 'bg-amber-100/90' : ''
-              }`}
-            >
+            <div className="px-6 py-3 border-b border-[#B45309]/25 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <span
-                  className={`w-2.5 h-2.5 rounded-full bg-amber-600 ${
-                    isRinging ? 'animate-ping' : 'animate-pulse'
+                  className={`w-2.5 h-2.5 rounded-full bg-[#B45309] ${
+                    isRinging ? 'animate-ping' : ''
                   }`}
                 />
-                <h3 className="text-sm font-semibold text-amber-950">
+                <h3 className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#78350F]">
                   {isRinging
                     ? `Incoming Transfer Ringing (${transferRequests.length})`
                     : `Transfer Requests Waiting (${transferRequests.length})`}
                 </h3>
               </div>
               <div className="flex items-center gap-2.5">
-                {soundAlerts && (
-                  isRinging ? (
+                {soundAlerts &&
+                  (isRinging ? (
                     <button
                       type="button"
                       onClick={handleSilenceAllTransfers}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-amber-400 bg-white text-amber-900 hover:bg-amber-50 whitespace-nowrap"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-[#B45309]/40 bg-white text-[#78350F] hover:bg-[#FEF3C7] whitespace-nowrap"
                     >
                       <VolumeX className="w-3.5 h-3.5" />
                       Silence Ring
@@ -1006,19 +950,18 @@ export function LiveOperationsView({
                     <button
                       type="button"
                       onClick={handleResumeRinging}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-amber-300 bg-white text-amber-900 hover:bg-amber-50 whitespace-nowrap"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-[#B45309]/30 bg-white text-[#78350F] hover:bg-[#FEF3C7] whitespace-nowrap"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                       Resume Ring
                     </button>
-                  )
-                )}
-                <span className="text-xs text-amber-800 hidden sm:inline">
-                  Click Accept &amp; Take Over to stop ringing and answer
+                  ))}
+                <span className="text-xs text-[#78350F]/80 hidden sm:inline">
+                  Accept &amp; Take Over stops ringing
                 </span>
               </div>
             </div>
-            <div className="divide-y divide-amber-200/80">
+            <div className="divide-y divide-[#B45309]/20">
               {transferRequests.map((call) => {
                 const callerLabel = call.callerName
                   ? `${call.callerName} (${call.direction === 'outbound' ? call.to : call.from})`
@@ -1031,18 +974,18 @@ export function LiveOperationsView({
                     className="px-6 py-3.5 flex flex-wrap items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 truncate">
+                      <div className="text-sm font-semibold text-[#191B23] truncate">
                         {callerLabel}{' '}
-                        <span className="font-normal text-slate-500">
+                        <span className="font-normal text-[#434654]">
                           · {call.transferDepartment || 'Sales / Support'}
                         </span>
                       </div>
-                      <p className="text-xs text-amber-900 mt-0.5 truncate">
+                      <p className="text-xs text-[#78350F] mt-0.5 truncate">
                         {call.transferReason || 'Caller requested a human specialist'}
                       </p>
                       {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
-                        <p className="text-[11px] font-medium text-amber-800 mt-1 inline-flex items-center gap-1">
-                          <PhoneForwarded className="w-3 h-3" />
+                        <p className="text-xs font-medium text-[#78350F] mt-1 inline-flex items-center gap-1">
+                          <PhoneForwarded className="w-3.5 h-3.5" />
                           Mobile fallback alerted (+{call.fallbackTargetPhone})
                         </p>
                       )}
@@ -1051,7 +994,7 @@ export function LiveOperationsView({
                       {call.fallbackStatus === 'triggered' && (
                         <a
                           href={`tel:+${(call.direction === 'outbound' ? call.to : call.from).replace(/\D/g, '')}`}
-                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-amber-300 bg-white text-amber-950 hover:bg-amber-100 whitespace-nowrap"
+                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-lg border border-[#B45309]/40 bg-white text-[#78350F] hover:bg-[#FEF3C7] whitespace-nowrap"
                         >
                           <PhoneForwarded className="w-3.5 h-3.5" />
                           Call Back
@@ -1064,7 +1007,7 @@ export function LiveOperationsView({
                             setSoftphoneSession({ call, mode: 'monitor' })
                           )
                         }
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#C3C5D7] bg-white text-[#191B23] hover:bg-[#F3F3FE] transition-colors whitespace-nowrap"
                       >
                         <Ear className="w-3.5 h-3.5" />
                         Listen In
@@ -1076,7 +1019,7 @@ export function LiveOperationsView({
                             setSoftphoneSession({ call, mode: 'takeover' })
                           )
                         }
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#1A56DB] text-white hover:bg-[#003FB1] transition-colors whitespace-nowrap"
                       >
                         <Headphones className="w-3.5 h-3.5" />
                         Accept &amp; Take Over
@@ -1089,499 +1032,552 @@ export function LiveOperationsView({
           </section>
         )}
 
-        {/* 4-Column Operational KPI Strip */}
+        {/* Row 1: 4 Clear KPI Cards */}
         <section
-          aria-label="Real-time operational metrics"
-          className="bg-white border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200"
+          aria-label="Key operational metrics"
+          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 items-stretch"
         >
-          <div className="p-5">
-            <div className="text-xs font-medium text-slate-500">
-              Concurrent Calls
-            </div>
-            <div className="flex items-baseline gap-2.5 mt-1.5">
-              <span className="text-2xl font-mono tabular-nums font-semibold text-slate-900">
-                {opsSummary.activeCount}
-              </span>
+          {/* KPI 1: Live Calls */}
+          <article className="h-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col justify-between gap-2">
+            <header className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-[#434654]">Live Calls</h3>
               <span
-                className={`text-xs font-medium ${
-                  opsSummary.activeCount > 0 ? 'text-[#16A34A]' : 'text-slate-400'
+                className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${
+                  opsSummary.activeCount > 0
+                    ? 'bg-[#DCFCE7] text-[#14532D]'
+                    : 'bg-[#DBE1FF] text-[#1B2D61]'
                 }`}
               >
-                {opsSummary.activeCount > 0 ? 'Live now' : 'Standby'}
+                {opsSummary.activeCount > 0 ? 'Live Now' : 'Standby'}
               </span>
-            </div>
-            <div className="text-xs font-mono tabular-nums text-slate-500 mt-1.5">
-              {opsSummary.activeTelecmiCount} TeleCMI · {opsSummary.activeWebCount} Web · Peak {opsSummary.peakConcurrent}
-            </div>
-          </div>
-
-          <div className="p-5">
-            <div className="text-xs font-medium text-slate-500">
-              Active Voice Agents
-            </div>
-            <div className="flex items-baseline gap-2 mt-1.5">
-              <span className="text-2xl font-mono tabular-nums font-semibold text-slate-900">
-                {opsSummary.activeAgentCount}
-              </span>
-              <span className="text-xs font-mono tabular-nums text-slate-500">
-                / {agents.length} configured
-              </span>
-            </div>
-            <div className="text-xs text-slate-500 mt-1.5 truncate">
-              Inbound line: {snapshot?.boundInboundAgentName ?? agents[0]?.name ?? 'Unassigned'}
-              {snapshot?.telecmiLineDisplay ? ` (${snapshot.telecmiLineDisplay})` : ''}
-            </div>
-          </div>
-
-          <div className="p-5">
-            <div className="text-xs font-medium text-slate-500">
-              Real-Time Total Spend (INR)
-            </div>
-            <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1.5">
-              {formatInr(opsSummary.totalSpendInr)}
-            </div>
-            <div className="text-xs font-mono tabular-nums text-slate-500 mt-1.5">
-              Live {formatInr(opsSummary.liveSpendInr)} ·{' '}
-              {opsSummary.burnRateInrPerMin > 0
-                ? `${formatInr(opsSummary.burnRateInrPerMin)}/min`
-                : formatUsd(opsSummary.totalAiUsd)}
-            </div>
-          </div>
-
-          <div className="p-5">
-            <div className="text-xs font-medium text-slate-500">
-              Token Throughput &amp; Volume
-            </div>
-            <div className="text-2xl font-mono tabular-nums font-semibold text-slate-900 mt-1.5">
-              {formatTokens(opsSummary.totalTokens)}
-            </div>
-            <div className="text-xs font-mono tabular-nums text-slate-500 mt-1.5">
-              {opsSummary.todayCallCount} calls today · Avg {formatDuration(opsSummary.avgDurationSeconds)}
-            </div>
-          </div>
-        </section>
-
-        {/* Focal Visualization: Concurrent Call Traffic & 24h Volume/Spend */}
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">
-                {chartMode === 'concurrent'
-                  ? 'Concurrent Call Traffic (Live 10-Minute Window)'
-                  : '24-Hour Call Volume & Spend (INR)'}
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {chartMode === 'concurrent'
-                  ? 'Real-time active voice sessions sampled every 10 seconds across TeleCMI phone and Web channels.'
-                  : 'Hourly completed and live call distribution with real-time INR spend totals.'}
+            </header>
+            <div className="flex flex-col gap-1">
+              <p className="font-[family-name:var(--font-display)] text-[28px] leading-[36px] tracking-[-0.3px] font-semibold text-[#191B23] tabular-nums">
+                {opsSummary.activeCount}
+              </p>
+              <p className="text-xs text-[#434654] tabular-nums">
+                {opsSummary.activeTelecmiCount} TeleCMI · {opsSummary.activeWebCount} Web · Peak today: {opsSummary.peakConcurrent}
               </p>
             </div>
+          </article>
 
-            <div className="flex flex-wrap items-center gap-4">
-              {/* Clean legend */}
-              <div className="flex items-center gap-4 text-xs text-slate-600">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#2563EB]" aria-hidden="true" />
-                  TeleCMI Phone
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-slate-800" aria-hidden="true" />
-                  Web Voice
-                </span>
-              </div>
-
-              {/* Interactive chart view switch */}
-              <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => setChartMode('concurrent')}
-                  className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                    chartMode === 'concurrent'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Live Concurrency
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setChartMode('hourly')}
-                  className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                    chartMode === 'hourly'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  24h Volume &amp; INR
-                </button>
-              </div>
+          {/* KPI 2: Agents Online */}
+          <article className="h-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col justify-between gap-2">
+            <header className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-[#434654]">Agents Online</h3>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#14532D] text-xs font-semibold">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#15803D]" aria-hidden="true" />
+                Online
+              </span>
+            </header>
+            <div className="flex flex-col gap-1">
+              <p className="font-[family-name:var(--font-display)] text-[28px] leading-[36px] tracking-[-0.3px] font-semibold text-[#191B23] tabular-nums">
+                {agents.length} / {agents.length}
+              </p>
+              <p className="text-xs text-[#434654] truncate">
+                {primaryAgentLabel}
+                {snapshot?.telecmiLineDisplay ? ` · ${snapshot.telecmiLineDisplay}` : ''}
+              </p>
             </div>
-          </div>
+          </article>
 
-          <div className="px-6 py-5">
-            {/* Hover Readout Bar */}
-            <div className="flex items-center justify-between text-xs text-slate-500 mb-3 min-h-[20px]">
-              {chartMode === 'concurrent' ? (
-                hoveredConcurrent ? (
-                  <div className="font-mono tabular-nums text-slate-700">
-                    <span className="font-semibold text-slate-900">
-                      {formatTimeWithSeconds(hoveredConcurrent.timestamp)}
-                    </span>{' '}
-                    · Total {hoveredConcurrent.totalConcurrent} concurrent ·{' '}
-                    {hoveredConcurrent.telecmiConcurrent} TeleCMI ·{' '}
-                    {hoveredConcurrent.webConcurrent} Web
+          {/* KPI 3: Calls Today */}
+          <article className="h-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col justify-between gap-2">
+            <header className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-[#434654]">Calls Today</h3>
+              <span className="text-xs text-[#434654] tabular-nums">
+                Avg {formatDuration(opsSummary.avgDurationSeconds)}
+              </span>
+            </header>
+            <div className="flex flex-col gap-1">
+              <p className="font-[family-name:var(--font-display)] text-[28px] leading-[36px] tracking-[-0.3px] font-semibold text-[#191B23] tabular-nums">
+                {opsSummary.todayCallCount}
+              </p>
+              <p className="text-xs text-[#434654] tabular-nums">
+                {formatTokens(opsSummary.totalTokens)} AI tokens processed
+              </p>
+            </div>
+          </article>
+
+          {/* KPI 4: Total Spend */}
+          <article className="h-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col justify-between gap-2">
+            <header className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-medium text-[#434654]">Total Spend</h3>
+              <span className="font-mono text-xs text-[#434654] tabular-nums">
+                {formatUsd(opsSummary.totalAiUsd)} USD
+              </span>
+            </header>
+            <div className="flex flex-col gap-1">
+              <p className="font-[family-name:var(--font-display)] text-[28px] leading-[36px] tracking-[-0.3px] font-semibold text-[#191B23] tabular-nums">
+                {formatInr(opsSummary.totalSpendInr)}
+              </p>
+              <p className="text-xs text-[#434654] tabular-nums">
+                {opsSummary.burnRateInrPerMin > 0
+                  ? `${formatInr(opsSummary.burnRateInrPerMin)}/min live rate`
+                  : `${formatInr(opsSummary.liveSpendInr)} active live rate`}
+              </p>
+            </div>
+          </article>
+        </section>
+
+        {/* Row 2: Balanced 12-Column Operational Grid */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Left 8 Columns: Call Traffic Chart + Recent Completed Calls Table */}
+          <div className="xl:col-span-8 flex flex-col gap-6">
+            {/* Call Traffic Panel */}
+            <section
+              aria-label="Call traffic"
+              className="bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col gap-4"
+            >
+              <header className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="font-[family-name:var(--font-display)] text-lg leading-6 font-semibold text-[#191B23]">
+                    Call Traffic
+                  </h3>
+                  <p className="text-xs text-[#434654] mt-0.5">
+                    {chartMode === 'hourly'
+                      ? `${opsSummary.todayCallCount} calls handled today across TeleCMI phone and Web voice`
+                      : `Live concurrent sessions sampled every 10s · Updated ${
+                          snapshot ? formatTimeWithSeconds(snapshot.serverTime) : '--:--:--'
+                        }`}
+                  </p>
+                </div>
+
+                <div
+                  className="inline-flex items-center gap-1 bg-[#F3F3FE] p-1 rounded-lg border border-[#C3C5D7]"
+                  role="tablist"
+                  aria-label="Traffic timeframe"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={chartMode === 'hourly'}
+                    onClick={() => setChartMode('hourly')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors duration-120 whitespace-nowrap ${
+                      chartMode === 'hourly'
+                        ? 'bg-white text-[#191B23] shadow-xs'
+                        : 'text-[#434654] hover:text-[#191B23]'
+                    }`}
+                  >
+                    24h Volume
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={chartMode === 'concurrent'}
+                    onClick={() => setChartMode('concurrent')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors duration-120 whitespace-nowrap ${
+                      chartMode === 'concurrent'
+                        ? 'bg-white text-[#191B23] shadow-xs'
+                        : 'text-[#434654] hover:text-[#191B23]'
+                    }`}
+                  >
+                    Live 10m
+                  </button>
+                </div>
+              </header>
+
+              {chartMode === 'hourly' ? (
+                <div className="flex flex-col gap-2">
+                  {/* Subtle hover readout */}
+                  <div className="min-h-[18px] text-xs font-mono tabular-nums text-[#434654]">
+                    {hoveredHour ? (
+                      <span>
+                        <strong className="text-[#191B23] font-medium">
+                          {hoveredHour.fullLabel}
+                        </strong>{' '}
+                        · {hoveredHour.totalCalls}{' '}
+                        {hoveredHour.totalCalls === 1 ? 'call' : 'calls'} (
+                        {hoveredHour.telecmiCalls} TeleCMI, {hoveredHour.webCalls} Web) ·{' '}
+                        {formatTokens(hoveredHour.tokens)} tok ·{' '}
+                        <strong className="text-[#191B23] font-medium">
+                          {formatInr(hoveredHour.spendInr)}
+                        </strong>
+                      </span>
+                    ) : (
+                      <span className="font-[family-name:var(--font-sans)]">
+                        Hover any bar to inspect hourly volume, tokens, and INR spend
+                      </span>
+                    )}
                   </div>
-                ) : (
-                  <div>
-                    Hover over timeline to inspect exact concurrent call counts
+
+                  <div
+                    className="h-36 flex items-end justify-between gap-2 pt-4 px-1 border-b border-[#C3C5D7]"
+                    onMouseLeave={() => setHoveredHourIdx(null)}
+                  >
+                    {chartBuckets.map((bucket) => {
+                      const fullIdx = hourlyBuckets.findIndex(
+                        (hb) => hb.hourMs === bucket.hourMs
+                      );
+                      const pct =
+                        bucket.totalCalls > 0
+                          ? Math.max(10, Math.round((bucket.totalCalls / maxHourlyCalls) * 100))
+                          : 0;
+                      const telePct =
+                        bucket.totalCalls > 0
+                          ? Math.round((bucket.telecmiCalls / bucket.totalCalls) * 100)
+                          : 0;
+                      const isHovered = hoveredHourIdx === fullIdx;
+
+                      return (
+                        <button
+                          key={bucket.hourMs}
+                          type="button"
+                          onMouseEnter={() => setHoveredHourIdx(fullIdx)}
+                          onFocus={() => setHoveredHourIdx(fullIdx)}
+                          title={`${bucket.fullLabel} — ${bucket.totalCalls} ${
+                            bucket.totalCalls === 1 ? 'call' : 'calls'
+                          } (${formatInr(bucket.spendInr)})`}
+                          aria-label={`${bucket.fullLabel}, ${bucket.totalCalls} calls`}
+                          className="flex-1 h-full flex flex-col justify-end items-center group focus:outline-none"
+                        >
+                          {bucket.totalCalls > 0 ? (
+                            <div
+                              className={`w-full rounded-t overflow-hidden flex flex-col-reverse transition-opacity ${
+                                isHovered ? 'opacity-100 ring-2 ring-[#003FB1]/40' : 'opacity-95 group-hover:opacity-100'
+                              }`}
+                              style={{ height: `${pct}%` }}
+                            >
+                              {bucket.telecmiCalls > 0 && (
+                                <div
+                                  className="w-full bg-[#1A56DB]"
+                                  style={{ height: `${Math.max(15, telePct)}%` }}
+                                />
+                              )}
+                              {bucket.webCalls > 0 && (
+                                <div
+                                  className="w-full bg-[#2E3039] flex-1"
+                                />
+                              )}
+                            </div>
+                          ) : (
+                            <div
+                              className={`w-full rounded-t h-1.5 transition-colors ${
+                                isHovered ? 'bg-[#C3C5D7]' : 'bg-[#EDEDF8]'
+                              }`}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
-                )
-              ) : hoveredHour ? (
-                <div className="font-mono tabular-nums text-slate-700">
-                  <span className="font-semibold text-slate-900">
-                    {hoveredHour.fullLabel}
-                  </span>{' '}
-                  · {hoveredHour.totalCalls}{' '}
-                  {hoveredHour.totalCalls === 1 ? 'call' : 'calls'} (
-                  {hoveredHour.telecmiCalls} TeleCMI, {hoveredHour.webCalls} Web) ·{' '}
-                  {formatTokens(hoveredHour.tokens)} tokens ·{' '}
-                  <span className="font-semibold text-slate-900">
-                    {formatInr(hoveredHour.spendInr)}
-                  </span>
+
+                  <div className="flex items-center justify-between text-[#434654] font-mono text-xs tabular-nums px-1">
+                    {chartBuckets.map((bucket, idx) => {
+                      const step = chartBuckets.length > 12 ? 3 : 2;
+                      const show = idx % step === 0 || idx === chartBuckets.length - 1;
+                      return (
+                        <span key={bucket.hourMs} className="flex-1 text-center truncate">
+                          {show ? `${bucket.label}:00` : ''}
+                        </span>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : (
-                <div>
-                  Hover over any hour bar to inspect volume, tokens, and INR spend
-                </div>
-              )}
+                <div className="bg-[#F3F3FE] rounded-lg p-4 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-[#434654] font-mono tabular-nums">
+                      {hoveredConcurrent ? (
+                        <>
+                          <strong className="text-[#191B23]">
+                            {formatTimeWithSeconds(hoveredConcurrent.timestamp)}
+                          </strong>{' '}
+                          · {hoveredConcurrent.totalConcurrent} total ({hoveredConcurrent.telecmiConcurrent} TeleCMI ·{' '}
+                          {hoveredConcurrent.webConcurrent} Web)
+                        </>
+                      ) : (
+                        `Sampled every 10s · Updated ${
+                          snapshot ? formatTimeWithSeconds(snapshot.serverTime) : '--:--:--'
+                        }`
+                      )}
+                    </span>
+                    <span className="font-mono text-[#191B23] tabular-nums">
+                      {opsSummary.activeCount} concurrent
+                    </span>
+                  </div>
 
-              <div className="font-mono tabular-nums text-[11px] text-slate-400">
-                Updated {snapshot ? formatTimeWithSeconds(snapshot.serverTime) : '--:--:--'}
-              </div>
-            </div>
-
-            {chartMode === 'concurrent' ? (
-              /* Stepped Area Chart for Real-Time Concurrent Call Traffic */
-              <div className="w-full overflow-x-auto">
-                <svg
-                  viewBox="0 0 960 210"
-                  className="w-full h-[210px] min-w-[600px] select-none"
-                  role="img"
-                  aria-label="Concurrent call traffic over the last 10 minutes"
-                  onMouseLeave={() => setHoveredConcurrentIdx(null)}
-                >
-                  {/* Horizontal Gridlines & Y Labels */}
-                  {Array.from({ length: maxConcurrentY + 1 }, (_, tick) => {
-                    const y = 175 - (tick / maxConcurrentY) * 150;
-                    return (
-                      <g key={tick}>
-                        <line
-                          x1={40}
-                          y1={y}
-                          x2={945}
-                          y2={y}
-                          stroke="#E2E8F0"
-                          strokeDasharray={tick === 0 ? undefined : '3 3'}
-                          strokeWidth={1}
-                        />
-                        <text
-                          x={30}
-                          y={y + 4}
-                          textAnchor="end"
-                          className="fill-slate-400 text-[10px] font-mono"
-                        >
-                          {tick}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {/* Total Concurrent Area + Line & TeleCMI Sub-Area */}
-                  {trafficSeries.length > 1 && (() => {
-                    const chartLeft = 40;
-                    const chartWidth = 905;
-                    const baseY = 175;
-                    const plotH = 150;
-                    const stepX = chartWidth / (trafficSeries.length - 1);
-
-                    const buildStepPaths = (
-                      getValue: (pt: (typeof trafficSeries)[number]) => number
-                    ) => {
-                      let line = '';
-                      for (let i = 0; i < trafficSeries.length; i++) {
-                        const x = chartLeft + i * stepX;
-                        const y = baseY - (getValue(trafficSeries[i]) / maxConcurrentY) * plotH;
-                        if (i === 0) {
-                          line += `M ${x} ${y}`;
-                        } else {
-                          const prevY =
-                            baseY - (getValue(trafficSeries[i - 1]) / maxConcurrentY) * plotH;
-                          line += ` L ${x} ${prevY} L ${x} ${y}`;
-                        }
-                      }
-                      const lastX = chartLeft + (trafficSeries.length - 1) * stepX;
-                      const area = `${line} L ${lastX} ${baseY} L ${chartLeft} ${baseY} Z`;
-                      return { line, area };
-                    };
-
-                    const totalPaths = buildStepPaths((pt) => pt.totalConcurrent);
-                    const telecmiPaths = buildStepPaths((pt) => pt.telecmiConcurrent);
-
-                    return (
-                      <>
-                        {/* Total concurrent fill (Web + TeleCMI) */}
-                        <path
-                          d={totalPaths.area}
-                          fill="#0F172A"
-                          fillOpacity={0.09}
-                        />
-                        {/* TeleCMI phone concurrent fill */}
-                        <path
-                          d={telecmiPaths.area}
-                          fill="#2563EB"
-                          fillOpacity={0.22}
-                        />
-                        {/* Total line */}
-                        <path
-                          d={totalPaths.line}
-                          fill="none"
-                          stroke="#0F172A"
-                          strokeWidth={2}
-                        />
-                        {/* TeleCMI line */}
-                        <path
-                          d={telecmiPaths.line}
-                          fill="none"
-                          stroke="#2563EB"
-                          strokeWidth={2}
-                        />
-
-                        {/* Hover indicator line & dot */}
-                        {hoveredConcurrentIdx !== null &&
-                          trafficSeries[hoveredConcurrentIdx] && (() => {
-                            const hx = chartLeft + hoveredConcurrentIdx * stepX;
-                            const hy =
-                              baseY -
-                              (trafficSeries[hoveredConcurrentIdx].totalConcurrent /
-                                maxConcurrentY) *
-                                plotH;
-                            return (
-                              <g>
-                                <line
-                                  x1={hx}
-                                  y1={20}
-                                  x2={hx}
-                                  y2={baseY}
-                                  stroke="#94A3B8"
-                                  strokeDasharray="2 2"
-                                />
-                                <circle
-                                  cx={hx}
-                                  cy={hy}
-                                  r={4}
-                                  fill="#2563EB"
-                                  stroke="#FFFFFF"
-                                  strokeWidth={2}
-                                />
-                              </g>
-                            );
-                          })()}
-
-                        {/* Interactive invisible hit columns */}
-                        {trafficSeries.map((pt, i) => {
-                          const x = chartLeft + i * stepX;
-                          const colW = Math.max(stepX, 8);
+                  {trafficSeries.length > 1 && trafficSeries.some((p) => p.totalConcurrent > 0) ? (
+                    <div className="w-full overflow-x-auto">
+                      <svg
+                        viewBox="0 0 720 110"
+                        className="w-full h-[110px] min-w-[420px] select-none"
+                        role="img"
+                        aria-label="Concurrent call traffic over the last 10 minutes"
+                        onMouseLeave={() => setHoveredConcurrentIdx(null)}
+                      >
+                        {Array.from({ length: maxConcurrentY + 1 }, (_, tick) => {
+                          const y = 92 - (tick / maxConcurrentY) * 76;
                           return (
-                            <rect
-                              key={pt.timestamp + i}
-                              x={x - colW / 2}
-                              y={15}
-                              width={colW}
-                              height={165}
-                              fill="transparent"
-                              onMouseEnter={() => setHoveredConcurrentIdx(i)}
+                            <line
+                              key={tick}
+                              x1={0}
+                              y1={y}
+                              x2={720}
+                              y2={y}
+                              stroke="#C3C5D7"
+                              strokeDasharray={tick === 0 ? undefined : '3 3'}
+                              strokeWidth={tick === 0 ? 1.5 : 0.75}
                             />
                           );
                         })}
-
-                        {/* X-Axis Time Labels every 10 samples */}
-                        {trafficSeries.map((pt, i) => {
-                          if (i % 10 !== 0 && i !== trafficSeries.length - 1) {
-                            return null;
-                          }
-                          const x = chartLeft + i * stepX;
-                          return (
-                            <text
-                              key={`lbl-${i}`}
-                              x={x}
-                              y={196}
-                              textAnchor={
-                                i === 0
-                                  ? 'start'
-                                  : i === trafficSeries.length - 1
-                                  ? 'end'
-                                  : 'middle'
+                        {(() => {
+                          const stepX = 720 / (trafficSeries.length - 1);
+                          const buildPath = (getVal: (pt: (typeof trafficSeries)[number]) => number) => {
+                            let d = '';
+                            for (let i = 0; i < trafficSeries.length; i++) {
+                              const x = i * stepX;
+                              const y = 92 - (getVal(trafficSeries[i]) / maxConcurrentY) * 76;
+                              if (i === 0) d += `M ${x} ${y}`;
+                              else {
+                                const prevY =
+                                  92 - (getVal(trafficSeries[i - 1]) / maxConcurrentY) * 76;
+                                d += ` L ${x} ${prevY} L ${x} ${y}`;
                               }
-                              className="fill-slate-400 text-[10px] font-mono"
-                            >
-                              {formatTimeShort(pt.timestamp)}
-                            </text>
+                            }
+                            return d;
+                          };
+                          const lineTotal = buildPath((p) => p.totalConcurrent);
+                          const lineTele = buildPath((p) => p.telecmiConcurrent);
+                          return (
+                            <>
+                              <path
+                                d={`${lineTotal} L 720 92 L 0 92 Z`}
+                                fill="#2E3039"
+                                fillOpacity={0.1}
+                              />
+                              <path
+                                d={`${lineTele} L 720 92 L 0 92 Z`}
+                                fill="#1A56DB"
+                                fillOpacity={0.22}
+                              />
+                              <path d={lineTotal} fill="none" stroke="#2E3039" strokeWidth={2} />
+                              <path d={lineTele} fill="none" stroke="#1A56DB" strokeWidth={2} />
+                              {trafficSeries.map((pt, i) => (
+                                <rect
+                                  key={pt.timestamp + i}
+                                  x={i * stepX - Math.max(stepX, 8) / 2}
+                                  y={0}
+                                  width={Math.max(stepX, 8)}
+                                  height={100}
+                                  fill="transparent"
+                                  onMouseEnter={() => setHoveredConcurrentIdx(i)}
+                                />
+                              ))}
+                            </>
                           );
-                        })}
-                      </>
-                    );
-                  })()}
-                </svg>
-              </div>
-            ) : (
-              /* 24-Hour Stacked Call Volume & Spend Chart */
-              <div className="w-full overflow-x-auto">
-                <svg
-                  viewBox="0 0 960 210"
-                  className="w-full h-[210px] min-w-[600px] select-none"
-                  role="img"
-                  aria-label="24 hour call volume and INR spend"
-                  onMouseLeave={() => setHoveredHourIdx(null)}
-                >
-                  {[0, Math.ceil(maxHourlyCalls / 2), maxHourlyCalls].map(
-                    (tick, idx) => {
-                      const y = 175 - (tick / maxHourlyCalls) * 150;
-                      return (
-                        <g key={`${tick}-${idx}`}>
-                          <line
-                            x1={40}
-                            y1={y}
-                            x2={945}
-                            y2={y}
-                            stroke="#E2E8F0"
-                            strokeDasharray={tick === 0 ? undefined : '3 3'}
-                            strokeWidth={1}
-                          />
-                          <text
-                            x={30}
-                            y={y + 4}
-                            textAnchor="end"
-                            className="fill-slate-400 text-[10px] font-mono"
-                          >
-                            {tick}
-                          </text>
-                        </g>
-                      );
-                    }
+                        })()}
+                      </svg>
+                    </div>
+                  ) : (
+                    <div className="h-24 flex items-end border-b-2 border-[#1A56DB]">
+                      <span className="text-xs text-[#434654] pb-2">
+                        No concurrent calls in the last 10 minutes.
+                      </span>
+                    </div>
                   )}
 
-                  {hourlyBuckets.map((bucket, idx) => {
-                    const chartLeft = 46;
-                    const slotW = 895 / 24;
-                    const barW = Math.max(12, slotW - 10);
-                    const x = chartLeft + idx * slotW + (slotW - barW) / 2;
-                    const baseY = 175;
-                    const plotH = 150;
-
-                    const teleH = (bucket.telecmiCalls / maxHourlyCalls) * plotH;
-                    const webH = (bucket.webCalls / maxHourlyCalls) * plotH;
-                    const isHovered = hoveredHourIdx === idx;
-
-                    return (
-                      <g
-                        key={bucket.hourMs}
-                        onMouseEnter={() => setHoveredHourIdx(idx)}
-                      >
-                        <rect
-                          x={chartLeft + idx * slotW}
-                          y={15}
-                          width={slotW}
-                          height={165}
-                          fill={isHovered ? '#F1F5F9' : 'transparent'}
-                        />
-                        {bucket.telecmiCalls > 0 && (
-                          <rect
-                            x={x}
-                            y={baseY - teleH}
-                            width={barW}
-                            height={Math.max(3, teleH)}
-                            rx={2}
-                            fill="#2563EB"
-                          />
+                  {trafficSeries.length > 1 && (
+                    <div className="flex items-center justify-between font-mono text-xs text-[#434654] tabular-nums">
+                      <span>{formatTimeShort(trafficSeries[0].timestamp)}</span>
+                      <span>
+                        {formatTimeShort(
+                          trafficSeries[Math.floor(trafficSeries.length / 2)].timestamp
                         )}
-                        {bucket.webCalls > 0 && (
-                          <rect
-                            x={x}
-                            y={baseY - teleH - webH}
-                            width={barW}
-                            height={Math.max(3, webH)}
-                            rx={2}
-                            fill="#0F172A"
-                          />
-                        )}
-                        {idx % 3 === 0 || idx === 23 ? (
-                          <text
-                            x={x + barW / 2}
-                            y={196}
-                            textAnchor="middle"
-                            className="fill-slate-400 text-[10px] font-mono"
-                          >
-                            {bucket.label}:00
-                          </text>
-                        ) : null}
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
-            )}
-          </div>
-        </section>
+                      </span>
+                      <span>
+                        {formatTimeShort(trafficSeries[trafficSeries.length - 1].timestamp)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
 
-        {/* Bottom 12-Column Operational Workspace */}
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* LEFT (7 cols): Live Concurrent Calls + Recent Completed Activity */}
-          <div className="xl:col-span-7 space-y-6">
-            {/* Active Concurrent Calls Panel */}
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            {/* Recent Completed Calls Table */}
+            <section
+              aria-label="Recent completed calls"
+              className="bg-white border border-[#C3C5D7] rounded-xl overflow-hidden flex flex-col"
+            >
+              <header className="p-6 border-b border-[#C3C5D7] flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Active Concurrent Calls
+                  <h3 className="font-[family-name:var(--font-display)] text-lg leading-6 font-semibold text-[#191B23]">
+                    Recent Completed Calls
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Live voice sessions streaming right now across browser and TeleCMI trunks
+                  <p className="text-xs text-[#434654] mt-0.5">
+                    Click any call to play its recording, transcript, and AI summary
                   </p>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-slate-600">
+                <span className="text-xs font-medium text-[#434654] tabular-nums">
+                  {recordedCalls.length} stored
+                </span>
+              </header>
+
+              {recordedCalls.length === 0 ? (
+                <div className="px-6 py-10 text-center text-sm text-[#434654]">
+                  Completed browser and TeleCMI calls will appear here automatically.
+                </div>
+              ) : (
+                <div className="w-full overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-[#C3C5D7] bg-[#F3F3FE]">
+                        <th
+                          scope="col"
+                          className="py-2.5 px-4 text-xs font-medium text-[#434654]"
+                        >
+                          Caller &amp; Inquiry
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-2.5 px-4 text-xs font-medium text-[#434654] whitespace-nowrap"
+                        >
+                          Outcome
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-2.5 px-4 text-xs font-medium text-[#434654] text-right whitespace-nowrap"
+                        >
+                          Duration
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-2.5 px-4 text-xs font-medium text-[#434654] text-right whitespace-nowrap"
+                        >
+                          Cost
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-2.5 px-4 text-xs font-medium text-[#434654] text-right"
+                        >
+                          <span className="sr-only">Play</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#C3C5D7]/70">
+                      {recordedCalls.slice(0, 8).map((call) => {
+                        const ch = call.channel === 'telecmi' ? 'telecmi' : 'web';
+                        const cost = calculateCallCost(
+                          call.usage,
+                          call.durationSeconds,
+                          ch,
+                          pricing
+                        );
+                        const outcome = deriveCallOutcome(call);
+                        const callerLabel =
+                          ch === 'telecmi'
+                            ? call.direction === 'outbound'
+                              ? call.to || call.from || 'TeleCMI'
+                              : call.from || 'TeleCMI'
+                            : 'Web Call';
+
+                        return (
+                          <tr
+                            key={call.id}
+                            onClick={() => onOpenRecording(call.id)}
+                            className="cursor-pointer hover:bg-[#F3F3FE] transition-colors duration-120"
+                          >
+                            <td className="py-3.5 px-4 max-w-[360px]">
+                              <p className="font-[family-name:var(--font-display)] text-[15px] leading-[22px] font-semibold text-[#191B23] tabular-nums truncate">
+                                {callerLabel} · {call.agentName}
+                              </p>
+                              <p className="text-xs text-[#434654] truncate mt-0.5">
+                                {call.overview?.headline ||
+                                  `${call.turnCount} turns · ${formatTimeShort(call.startedAt)}`}
+                              </p>
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                  outcome.tone === 'success'
+                                    ? 'bg-[#DCFCE7] text-[#14532D]'
+                                    : outcome.tone === 'secondary'
+                                    ? 'bg-[#DBE1FF] text-[#1B2D61]'
+                                    : 'bg-[#EDEDF8] text-[#434654]'
+                                }`}
+                              >
+                                {outcome.label}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-[13px] text-[#434654] tabular-nums whitespace-nowrap">
+                              {formatDuration(call.durationSeconds)}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-[13px] font-medium text-[#191B23] tabular-nums whitespace-nowrap">
+                              {formatInr(cost.totalCostInr)}
+                            </td>
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenRecording(call.id);
+                                }}
+                                aria-label={`Play recording for ${callerLabel}`}
+                                className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-[#C3C5D7] text-[#434654] hover:text-[#003FB1] hover:border-[#003FB1] transition-colors duration-120"
+                              >
+                                <Play className="w-4 h-4 fill-current" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Right 4 Columns: Active Calls + Voice Agent Fleet + Spend Breakdown */}
+          <div className="xl:col-span-4 flex flex-col gap-6">
+            {/* Active Calls Monitor */}
+            <article className="w-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col gap-4">
+              <header className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-[family-name:var(--font-display)] text-lg leading-6 font-semibold text-[#191B23]">
+                    Active Calls
+                  </h3>
+                  <p className="text-xs text-[#434654] mt-0.5">
+                    Live Web &amp; TeleCMI trunk sessions
+                  </p>
+                </div>
+                <span className="font-mono text-xs text-[#434654] tabular-nums shrink-0">
                   {activeCallMetrics.length} live
                 </span>
-              </div>
+              </header>
 
               {activeCallMetrics.length === 0 ? (
-                <div className="px-6 py-10 text-center space-y-3">
-                  <p className="text-sm font-medium text-slate-900">
-                    No calls in progress right now
-                  </p>
-                  <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-                    Start a browser test call or receive/place a TeleCMI phone call to watch live duration, spoken activity, token consumption, and INR spend update in real time.
-                  </p>
-                  <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                <>
+                  <div className="bg-[#F3F3FE] rounded-lg p-4 flex flex-col gap-1">
+                    <p className="font-[family-name:var(--font-display)] text-[15px] font-semibold text-[#191B23]">
+                      No active calls
+                    </p>
+                    <p className="text-xs text-[#434654] leading-relaxed">
+                      Start a browser test call or place a TeleCMI phone call to watch live audio, transcript, and INR spend update.
+                    </p>
+                  </div>
+
+                  <footer className="flex flex-col gap-2">
                     <button
                       type="button"
                       onClick={() => onStartQuickCall()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#1A56DB] text-white text-sm font-medium hover:bg-[#003FB1] transition-colors duration-120"
                     >
-                      <Phone className="w-3.5 h-3.5" />
-                      Start Web Voice Call
+                      <Phone className="w-[18px] h-[18px] shrink-0" />
+                      Test Web Call
                     </button>
                     <button
                       type="button"
                       onClick={onOpenTelecmi}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-white text-[#191B23] border border-[#C3C5D7] text-sm font-medium hover:bg-[#F3F3FE] transition-colors duration-120"
                     >
-                      <PhoneCall className="w-3.5 h-3.5" />
+                      <PhoneCall className="w-[18px] h-[18px] shrink-0" />
                       Open TeleCMI Phone
                     </button>
-                  </div>
-                </div>
+                  </footer>
+                </>
               ) : (
-                <div className="divide-y divide-slate-200">
+                <div className="flex flex-col gap-3">
                   {activeCallMetrics.map(({ call, durationSeconds, cost }) => {
                     const fetchedCrm = fetchedCrmByCall[call.id];
                     const effectiveCrm = call.crmInfo ?? fetchedCrm?.crmInfo ?? null;
@@ -1595,140 +1591,88 @@ export function LiveOperationsView({
                         call.crmInfo?.status === 'hit');
 
                     return (
-                    <div key={call.id} className="px-6 py-4 space-y-2.5">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          {call.channel === 'telecmi' ? (
-                            call.direction === 'outbound' ? (
-                              <PhoneOutgoing className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
-                            ) : (
-                              <PhoneIncoming className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
-                            )
-                          ) : (
-                            <Volume2 className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 text-sm font-medium text-slate-900">
-                              <span className="truncate">{call.agentName}</span>
-                              <span className="text-slate-300">·</span>
-                              <span className="text-xs font-mono tabular-nums text-slate-600 truncate">
-                                {call.channel === 'telecmi'
-                                  ? call.direction === 'outbound'
-                                    ? call.to
-                                    : call.from
-                                  : 'Web Call'}
-                              </span>
-                              {(effectiveCrm?.name || call.callerName) && (
-                                <>
-                                  <span className="text-slate-300">·</span>
-                                  <span className="text-xs font-medium text-slate-800 truncate">
-                                    {effectiveCrm?.name || call.callerName}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] shrink-0" />
-                              <span className="text-[#16A34A] font-medium">
-                                {getActivityText(call.activity)}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {call.channel === 'telecmi'
-                                  ? `TeleCMI ${call.direction}`
-                                  : `Web ${call.direction}`}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                {call.turnCount} turns
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-mono tabular-nums font-semibold text-slate-900">
-                            {formatInr(cost.totalCostInr)}
-                          </div>
-                          <div className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
-                            {formatDuration(durationSeconds)} ·{' '}
-                            {formatTokens(call.usage.totalTokens)} tok
-                          </div>
-                        </div>
-                      </div>
-
-                      {effectiveCrm?.status === 'hit' && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md px-3 py-1.5">
-                          <span className="font-medium text-slate-700">
-                            Padmashree CRM
-                          </span>
-                          {bal.balanceText && (
-                            <span
-                              className={`font-mono tabular-nums font-medium ${
-                                bal.balanceDue ? 'text-amber-700' : 'text-emerald-700'
-                              }`}
-                            >
-                              Balance: {bal.balanceText}
-                            </span>
-                          )}
-                          {bal.ordersCount > 0 && (
-                            <span className="font-mono tabular-nums text-slate-600">
-                              Orders: {bal.ordersCount}
-                            </span>
-                          )}
-                          {bal.latestOrderStatus && (
-                            <span className="text-slate-600">
-                              Status: <strong className="font-medium text-slate-800">{bal.latestOrderStatus}</strong>
-                            </span>
-                          )}
-                          {effectiveCrm.nextAction && (
-                            <span className="text-[#2563EB] truncate max-w-xs">
-                              Next: {effectiveCrm.nextAction}
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      {call.lastUtterance && (
-                        <p className="text-xs text-slate-600 bg-[#F8F9FA] border border-slate-200 rounded-md px-3 py-2 truncate">
-                          &ldquo;{call.lastUtterance}&rdquo;
-                        </p>
-                      )}
-
-                      <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-slate-500 flex flex-wrap items-center gap-2">
-                          {call.canTakeOver ? (
-                            <>
-                              {call.controlMode === 'human' ? (
-                                <span className="text-[#2563EB]">
-                                  Live with human operator: {call.operatorName || 'Staff'}
-                                </span>
-                              ) : call.controlMode === 'transfer_requested' ? (
-                                <span className="text-amber-700">
-                                  Transfer requested ({call.transferDepartment || 'Sales / Support'})
-                                </span>
+                      <div
+                        key={call.id}
+                        className="bg-[#F3F3FE] border border-[#C3C5D7]/80 rounded-lg p-3.5 flex flex-col gap-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0">
+                            {call.channel === 'telecmi' ? (
+                              call.direction === 'outbound' ? (
+                                <PhoneOutgoing className="w-4 h-4 text-[#1A56DB] shrink-0 mt-0.5" />
                               ) : (
-                                <span>Handled by AI ({call.agentName})</span>
-                              )}
-                              {typeof call.monitorCount === 'number' && call.monitorCount > 0 && (
-                                <span className="inline-flex items-center gap-1 text-slate-600">
-                                  <Ear className="w-3 h-3" />
-                                  {call.monitorCount} listening
+                                <PhoneIncoming className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" />
+                              )
+                            ) : (
+                              <Volume2 className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-[#191B23] truncate">
+                                {call.agentName}{' '}
+                                <span className="font-mono font-normal text-xs text-[#434654]">
+                                  ·{' '}
+                                  {call.channel === 'telecmi'
+                                    ? call.direction === 'outbound'
+                                      ? call.to
+                                      : call.from
+                                    : 'Web Call'}
                                 </span>
+                              </div>
+                              {(effectiveCrm?.name || call.callerName) && (
+                                <div className="text-xs font-medium text-[#191B23] truncate">
+                                  {effectiveCrm?.name || call.callerName}
+                                </div>
                               )}
-                              {call.fallbackStatus === 'triggered' && call.fallbackTargetPhone && (
-                                <span className="inline-flex items-center gap-1 text-amber-700">
-                                  <PhoneForwarded className="w-3 h-3" />
-                                  Fallback alerted
+                              <div className="flex items-center gap-1.5 text-xs text-[#434654] mt-0.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#15803D] shrink-0" />
+                                <span className="text-[#15803D] font-medium">
+                                  {getActivityText(call.activity)}
                                 </span>
-                              )}
-                            </>
-                          ) : (
-                            <span>Handled by AI ({call.agentName})</span>
-                          )}
-                        </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {call.turnCount} turns
+                                </span>
+                              </div>
+                            </div>
+                          </div>
 
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-mono tabular-nums font-semibold text-[#191B23]">
+                              {formatInr(cost.totalCostInr)}
+                            </div>
+                            <div className="text-xs font-mono tabular-nums text-[#434654]">
+                              {formatDuration(durationSeconds)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {effectiveCrm?.status === 'hit' && (
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs bg-white border border-[#C3C5D7]/70 rounded px-2.5 py-1.5">
+                            <span className="font-medium text-[#191B23]">CRM</span>
+                            {bal.balanceText && (
+                              <span
+                                className={`font-mono tabular-nums font-medium ${
+                                  bal.balanceDue ? 'text-[#B45309]' : 'text-[#15803D]'
+                                }`}
+                              >
+                                {bal.balanceText}
+                              </span>
+                            )}
+                            {bal.ordersCount > 0 && (
+                              <span className="font-mono tabular-nums text-[#434654]">
+                                {bal.ordersCount} orders
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {call.lastUtterance && (
+                          <p className="text-xs text-[#434654] bg-white rounded px-2.5 py-1.5 truncate">
+                            &ldquo;{call.lastUtterance}&rdquo;
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {showCrmToggle && (
                             <button
                               type="button"
@@ -1738,34 +1682,36 @@ export function LiveOperationsView({
                                   ...prev,
                                   [call.id]: nextOpen,
                                 }));
-                                if (nextOpen && !fetchedCrm?.loading && !fetchedCrm?.crmInfo && !call.crmInfo) {
+                                if (
+                                  nextOpen &&
+                                  !fetchedCrm?.loading &&
+                                  !fetchedCrm?.crmInfo &&
+                                  !call.crmInfo
+                                ) {
                                   void fetchLiveCallCrm(call);
                                 }
                               }}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-                                isCrmExpanded
-                                  ? 'border-blue-200 bg-blue-50 text-[#2563EB]'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                              }`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[#C3C5D7] bg-white text-[#191B23] hover:bg-[#EDEDF8] transition-colors"
                             >
-                              <UserSearch className="w-3 h-3" />
-                              {isCrmExpanded ? 'Hide Customer' : 'Customer Info'}
+                              <UserSearch className="w-3.5 h-3.5" />
+                              {isCrmExpanded ? 'Hide CRM' : 'CRM'}
                             </button>
                           )}
-                          {call.canTakeOver && (
-                            confirmHangupId === call.id ? (
+
+                          {call.canTakeOver &&
+                            (confirmHangupId === call.id ? (
                               <>
                                 <button
                                   type="button"
                                   onClick={() => setConfirmHangupId(null)}
-                                  className="px-2.5 py-1 text-[11px] rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                  className="px-2.5 py-1 text-xs rounded border border-[#C3C5D7] bg-white text-[#434654]"
                                 >
                                   Cancel
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleQuickHangUp(call.id)}
-                                  className="px-2.5 py-1 text-[11px] font-medium rounded bg-[#DC2626] text-white hover:bg-red-700"
+                                  className="px-2.5 py-1 text-xs font-medium rounded bg-[#BA1A1A] text-white hover:bg-[#93000A]"
                                 >
                                   Confirm End
                                 </button>
@@ -1780,187 +1726,97 @@ export function LiveOperationsView({
                                         setSoftphoneSession({ call, mode: 'monitor' })
                                       )
                                     }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[#C3C5D7] bg-white text-[#191B23] hover:bg-[#EDEDF8]"
                                   >
-                                    <Ear className="w-3 h-3" />
-                                    Listen In
+                                    <Ear className="w-3.5 h-3.5" />
+                                    Listen
                                   </button>
                                 )}
-                                {call.controlMode === 'human' &&
-                                softphoneSession?.call.id !== call.id ? (
-                                  <span className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-500">
-                                    Owned by {call.operatorName || 'Staff'}
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      ensureOperatorAccess(() =>
-                                        setSoftphoneSession({ call, mode: 'takeover' })
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 px-3 py-1 text-[11px] font-medium rounded bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap"
-                                  >
-                                    <Headphones className="w-3 h-3" />
-                                    {softphoneSession?.call.id === call.id
-                                      ? 'Open Console'
-                                      : call.controlMode === 'transfer_requested'
-                                      ? 'Accept Transfer'
-                                      : 'Take Over'}
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    ensureOperatorAccess(() =>
+                                      setSoftphoneSession({ call, mode: 'takeover' })
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded bg-[#1A56DB] text-white hover:bg-[#003FB1]"
+                                >
+                                  <Headphones className="w-3.5 h-3.5" />
+                                  {softphoneSession?.call.id === call.id
+                                    ? 'Console'
+                                    : call.controlMode === 'transfer_requested'
+                                    ? 'Accept'
+                                    : 'Take Over'}
+                                </button>
                                 {call.controlMode !== 'human' && (
                                   <button
                                     type="button"
                                     onClick={() => setConfirmHangupId(call.id)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-red-200 text-[#DC2626] hover:bg-red-50 transition-colors whitespace-nowrap"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-[#BA1A1A]/30 bg-white text-[#BA1A1A] hover:bg-[#FFDAD6]/40"
                                   >
-                                    <PhoneOff className="w-3 h-3" />
-                                    Hang Up
+                                    <PhoneOff className="w-3.5 h-3.5" />
+                                    End
                                   </button>
                                 )}
                               </>
-                            )
-                          )}
+                            ))}
                         </div>
-                      </div>
 
-                      {isCrmExpanded && (
-                        <div className="pt-2 border-t border-slate-100">
-                          {fetchedCrm?.error && !effectiveCrm ? (
-                            <div className="flex items-center justify-between gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
-                              <span>{fetchedCrm.error}</span>
-                              {hasPhoneDigits && (
-                                <button
-                                  type="button"
-                                  onClick={() => void fetchLiveCallCrm(call)}
-                                  className="text-[11px] font-medium underline shrink-0"
-                                >
-                                  Retry
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <CustomerCrmDetails
-                              crmInfo={effectiveCrm}
-                              quotationsData={fetchedCrm?.quotes}
-                              compact
-                              loading={Boolean(fetchedCrm?.loading)}
-                              onRefresh={
-                                hasPhoneDigits ? () => void fetchLiveCallCrm(call) : undefined
-                              }
-                            />
-                          )}
-                        </div>
-                      )}
-                    </div>
+                        {isCrmExpanded && (
+                          <div className="pt-2 border-t border-[#C3C5D7]/60">
+                            {fetchedCrm?.error && !effectiveCrm ? (
+                              <div className="flex items-center justify-between gap-2 text-xs text-[#78350F] bg-[#FEF3C7] rounded px-2.5 py-1.5">
+                                <span>{fetchedCrm.error}</span>
+                                {hasPhoneDigits && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void fetchLiveCallCrm(call)}
+                                    className="font-medium underline shrink-0"
+                                  >
+                                    Retry
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <CustomerCrmDetails
+                                crmInfo={effectiveCrm}
+                                quotationsData={fetchedCrm?.quotes}
+                                compact
+                                loading={Boolean(fetchedCrm?.loading)}
+                                onRefresh={
+                                  hasPhoneDigits ? () => void fetchLiveCallCrm(call) : undefined
+                                }
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
               )}
-            </section>
+            </article>
 
-            {/* Recent Completed Calls Operational Ledger */}
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Recent Completed Calls
+            {/* Voice Agent Fleet */}
+            <section
+              aria-label="Voice agent fleet"
+              className="w-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col gap-4"
+            >
+              <header className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="font-[family-name:var(--font-display)] text-lg leading-6 font-semibold text-[#191B23]">
+                    Voice Agent Fleet
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Click any call to play its WAV recording, transcript, and AI overview
+                  <p className="text-xs text-[#434654] mt-0.5">
+                    Channel assignment and per-agent spend
                   </p>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {recordedCalls.length} stored
+                <span className="text-xs font-medium text-[#434654] tabular-nums shrink-0">
+                  {agents.length} {agents.length === 1 ? 'agent' : 'agents'}
                 </span>
-              </div>
+              </header>
 
-              {recordedCalls.length === 0 ? (
-                <div className="px-6 py-8 text-center text-xs text-slate-500">
-                  Completed browser and TeleCMI calls will appear here automatically.
-                </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-[#F8F9FA] text-slate-500 font-medium">
-                        <th className="py-2.5 px-6">Agent &amp; Overview</th>
-                        <th className="py-2.5 px-3 text-right">Duration</th>
-                        <th className="py-2.5 px-3 text-right">Tokens</th>
-                        <th className="py-2.5 px-6 text-right">Spend (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {recordedCalls.slice(0, 8).map((call) => {
-                        const ch = call.channel === 'telecmi' ? 'telecmi' : 'web';
-                        const cost = calculateCallCost(
-                          call.usage,
-                          call.durationSeconds,
-                          ch,
-                          pricing
-                        );
-                        return (
-                          <tr
-                            key={call.id}
-                            onClick={() => onOpenRecording(call.id)}
-                            className="cursor-pointer hover:bg-slate-50 transition-colors"
-                          >
-                            <td className="py-3 px-6 max-w-[320px]">
-                              <div className="font-medium text-slate-900 truncate">
-                                {call.agentName}{' '}
-                                <span className="font-normal text-slate-400">
-                                  · {ch === 'telecmi' ? call.from || 'TeleCMI' : 'Web Call'}
-                                </span>
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                                {call.overview?.headline ||
-                                  `${call.turnCount} turns · ${new Date(
-                                    call.startedAt
-                                  ).toLocaleTimeString([], {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}`}
-                              </div>
-                            </td>
-                            <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                              {formatDuration(call.durationSeconds)}
-                            </td>
-                            <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                              {formatTokens(call.usage?.totalTokens ?? 0)}
-                            </td>
-                            <td className="py-3 px-6 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                              {formatInr(cost.totalCostInr)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-
-          {/* RIGHT (5 cols): Active Voice Agents Fleet + Real-Time INR Spend Split */}
-          <div className="xl:col-span-5 space-y-6">
-            {/* Active Voice Agents Fleet */}
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Voice Agents Fleet
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Live concurrency, channel assignment, and per-agent spend
-                  </p>
-                </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {agents.length} agents
-                </span>
-              </div>
-
-              <div className="divide-y divide-slate-100">
+              <div className="flex flex-col gap-2">
                 {agentFleet.map(
                   ({
                     agent,
@@ -1970,137 +1826,126 @@ export function LiveOperationsView({
                     spendInr,
                     isBoundTelecmi,
                   }) => (
-                    <div
+                    <button
                       key={agent.id}
-                      className="px-6 py-3.5 flex items-center justify-between gap-3"
+                      type="button"
+                      onClick={() => onSelectAgentInStudio(agent.id)}
+                      className="w-full text-left bg-[#F3F3FE] border border-[#C3C5D7] rounded-lg p-3.5 flex items-center justify-between gap-2 hover:border-[#003FB1] transition-colors duration-120 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#003FB1]"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <AgentAvatar
                           name={agent.name}
                           avatarUrl={agent.avatarUrl}
                           size="sm"
                         />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-sm font-medium text-slate-900 truncate">
+                        <div className="flex flex-col min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-[family-name:var(--font-display)] text-[15px] font-semibold text-[#191B23] truncate">
                               {agent.name}
                             </span>
-                            <span className="text-[11px] text-slate-400 shrink-0">
+                            <span className="text-xs text-[#434654] shrink-0">
                               · {agent.voice}
                             </span>
                           </div>
-                          <div className="text-xs mt-0.5 truncate">
-                            {activeCount > 0 ? (
-                              <span className="text-[#16A34A] font-medium">
-                                On call ({activeCount} live)
-                              </span>
-                            ) : isBoundTelecmi ? (
-                              <span className="text-[#2563EB] font-medium">
-                                Active on TeleCMI line
-                              </span>
-                            ) : (
-                              <span className="text-slate-500">Ready</span>
-                            )}
-                            <span className="text-slate-400"> · </span>
-                            <span className="font-mono tabular-nums text-slate-500">
-                              {totalCalls} {totalCalls === 1 ? 'call' : 'calls'}
-                            </span>
-                          </div>
+                          <span
+                            className={`text-xs truncate ${
+                              activeCount > 0
+                                ? 'text-[#15803D] font-medium'
+                                : isBoundTelecmi
+                                ? 'text-[#003FB1]'
+                                : 'text-[#434654]'
+                            }`}
+                          >
+                            {activeCount > 0
+                              ? `On call (${activeCount} live) · ${totalCalls} calls`
+                              : isBoundTelecmi
+                              ? `TeleCMI · ${totalCalls} ${totalCalls === 1 ? 'call' : 'calls'}`
+                              : `Ready · ${totalCalls} ${totalCalls === 1 ? 'call' : 'calls'}`}
+                          </span>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-3 shrink-0">
-                        <div className="text-right">
-                          <div className="text-xs font-mono tabular-nums font-semibold text-slate-900">
-                            {formatInr(spendInr)}
-                          </div>
-                          <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                            {formatTokens(tokens)} tok
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onSelectAgentInStudio(agent.id)}
-                          aria-label={`Open ${agent.name} in Agent Studio`}
-                          className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-slate-900 hover:bg-slate-50 transition-colors"
-                        >
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        </button>
+                      <div className="text-right flex flex-col items-end shrink-0">
+                        <span className="font-mono text-[13px] font-medium text-[#191B23] tabular-nums">
+                          {formatInr(spendInr)}
+                        </span>
+                        <span className="font-mono text-xs text-[#434654] tabular-nums">
+                          {formatTokens(tokens)} tok
+                        </span>
                       </div>
-                    </div>
+                    </button>
                   )
                 )}
               </div>
             </section>
 
-            {/* Real-Time Spend Breakdown in INR */}
-            <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-              <div className="flex items-start justify-between gap-3">
+            {/* Spend Breakdown (INR) */}
+            <section
+              aria-label="Spend breakdown"
+              className="w-full bg-white border border-[#C3C5D7] rounded-xl p-6 flex flex-col gap-4"
+            >
+              <header className="flex items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Spend Composition (INR)
+                  <h3 className="font-[family-name:var(--font-display)] text-lg leading-6 font-semibold text-[#191B23]">
+                    Spend Breakdown (INR)
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Live AI token charges converted at ₹{pricing.usdToInr}/USD plus TeleCMI line usage
+                  <p className="text-xs text-[#434654] mt-0.5">
+                    AI tokens converted at ₹{pricing.usdToInr}/USD
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={onOpenBilling}
-                  className="text-xs font-medium text-[#2563EB] hover:text-[#1D4ED8] whitespace-nowrap shrink-0"
+                  className="text-xs font-medium text-[#003FB1] hover:underline whitespace-nowrap shrink-0"
                 >
                   Edit Rates
                 </button>
-              </div>
+              </header>
 
-              {/* Clean proportional spend bar */}
-              <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden flex">
+              {/* Visual Split Bar */}
+              <div className="w-full h-2.5 rounded-full bg-[#EDEDF8] overflow-hidden flex">
                 <div
-                  className="h-full bg-slate-900 transition-all"
+                  className="h-full bg-[#2E3039] transition-all"
                   style={{ width: `${aiSharePct}%` }}
-                  title={`AI Token Spend: ${formatInr(opsSummary.totalAiInr)}`}
+                  title={`AI Tokens: ${Math.round(aiSharePct)}%`}
                 />
                 {telecmiSharePct > 0 && (
                   <div
-                    className="h-full bg-[#2563EB] transition-all"
+                    className="h-full bg-[#1A56DB] transition-all"
                     style={{ width: `${telecmiSharePct}%` }}
-                    title={`TeleCMI Line Spend: ${formatInr(opsSummary.totalTelecmiInr)}`}
+                    title={`TeleCMI Trunk: ${Math.round(telecmiSharePct)}%`}
                   />
                 )}
               </div>
 
-              <div className="divide-y divide-slate-100 text-xs">
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <span className="flex items-center gap-2 text-slate-700">
-                    <span className="w-2 h-2 rounded-xs bg-slate-900 shrink-0" />
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 text-xs text-[#191B23]">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#2E3039] shrink-0" aria-hidden="true" />
                     Gemini Live AI Tokens
                   </span>
-                  <span className="font-mono tabular-nums font-medium text-slate-900">
-                    {formatInr(opsSummary.totalAiInr)}{' '}
-                    <span className="text-slate-400 font-normal">
-                      ({formatUsd(opsSummary.totalAiUsd)})
-                    </span>
+                  <span className="font-mono text-xs text-[#191B23] tabular-nums">
+                    {formatInr(opsSummary.totalAiInr)}
                   </span>
                 </div>
-
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <span className="flex items-center gap-2 text-slate-700">
-                    <span className="w-2 h-2 rounded-xs bg-[#2563EB] shrink-0" />
-                    TeleCMI Phone Trunk (₹{pricing.telecmiPerMinInr}/min)
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 text-xs text-[#434654]">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-[#1A56DB] shrink-0" aria-hidden="true" />
+                    TeleCMI Trunk (₹{pricing.telecmiPerMinInr}/min)
                   </span>
-                  <span className="font-mono tabular-nums font-medium text-slate-900">
+                  <span className="font-mono text-xs text-[#434654] tabular-nums">
                     {formatInr(opsSummary.totalTelecmiInr)}
                   </span>
                 </div>
+              </div>
 
-                <div className="pt-3 flex items-center justify-between gap-3">
-                  <span className="font-semibold text-slate-900">
-                    Real-Time Total Spend
-                  </span>
-                  <span className="text-sm font-mono tabular-nums font-semibold text-slate-900">
-                    {formatInr(opsSummary.totalSpendInr)}
-                  </span>
-                </div>
+              <div className="pt-3 border-t border-[#C3C5D7] flex items-center justify-between">
+                <span className="font-[family-name:var(--font-display)] text-[15px] font-semibold text-[#191B23]">
+                  Total Spend
+                </span>
+                <span className="font-mono text-[13px] font-medium text-[#191B23] tabular-nums">
+                  {formatInr(opsSummary.totalSpendInr)}
+                </span>
               </div>
             </section>
           </div>

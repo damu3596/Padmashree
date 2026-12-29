@@ -31,7 +31,7 @@ export function AgentAvatar({ name, avatarUrl, size = 'md' }: AgentAvatarProps) 
         alt={`Studio portrait of ${name}`}
         referrerPolicy="no-referrer"
         onError={() => setHasError(true)}
-        className={`${sizeClass} rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100`}
+        className={`${sizeClass} rounded-lg object-cover border border-[#C3C5D7] shrink-0 bg-[#F3F3FE]`}
       />
     );
   }
@@ -39,7 +39,7 @@ export function AgentAvatar({ name, avatarUrl, size = 'md' }: AgentAvatarProps) 
   return (
     <div
       aria-label={name}
-      className={`${sizeClass} rounded-lg bg-slate-900 text-white font-semibold flex items-center justify-center shrink-0 tracking-tight border border-slate-800`}
+      className={`${sizeClass} rounded-lg bg-[#2E3039] text-[#F0F0FB] font-[family-name:var(--font-display)] font-semibold flex items-center justify-center shrink-0 tracking-tight`}
     >
       {initials}
     </div>

@@ -1,17 +1,39 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: "Red Hat Text", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-cadence-surface: #FAF8FF;
+  --color-cadence-surface-low: #F3F3FE;
+  --color-cadence-surface-container: #EDEDF8;
+  --color-cadence-primary: #003FB1;
+  --color-cadence-primary-container: #1A56DB;
+  --color-cadence-secondary-container: #DBE1FF;
+  --color-cadence-on-secondary-container: #1B2D61;
+  --color-cadence-inverse: #2E3039;
+  --color-cadence-on-inverse: #F0F0FB;
+  --color-cadence-ink: #191B23;
+  --color-cadence-ink-muted: #434654;
+  --color-cadence-outline: #C3C5D7;
+  --color-cadence-success: #15803D;
+  --color-cadence-success-container: #DCFCE7;
+  --color-cadence-on-success-container: #14532D;
+  --color-cadence-warning: #B45309;
+  --color-cadence-warning-container: #FEF3C7;
+  --color-cadence-on-warning-container: #78350F;
+  --color-cadence-error: #BA1A1A;
+  --color-cadence-error-container: #FFDAD6;
+  --color-cadence-on-error-container: #93000A;
 }
 
 @layer base {
   html,
   body {
     font-family: var(--font-sans);
-    color: #0f172a;
-    background-color: #f8f9fa;
+    color: #191b23;
+    background-color: #faf8ff;
   }
 
   h1,
