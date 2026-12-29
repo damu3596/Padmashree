@@ -505,6 +505,21 @@ function sendLiveGreetingPrompt(
   });
 }
 
+function withConnectTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 12_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`)),
+        timeoutMs
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 function resolveSpokenGreetingText(
   agent: VoiceAgent,
   callerCtx: {
@@ -5782,8 +5797,17 @@ async function startServer() {
                 liveOps.updateCall(webCallId, { usage: updatedUsage });
                 sendToClient({ type: 'usage', usage: updatedUsage });
               },
+              onThinkingChange: (thinking) => {
+                liveOps.updateCall(webCallId, {
+                  activity: thinking ? 'thinking' : 'listening',
+                });
+                sendToClient({
+                  type: 'interaction_status',
+                  status: thinking ? 'in_progress' : 'idle',
+                });
+              },
               onError: (errMsg) => {
-                sendToClient({ type: 'error', message: errMsg });
+                logVoiceDiag('web', webCallId, 'sarvam_error', { error: errMsg });
               },
               onClose: (code, reason) => {
                 if (webCallId) liveOps.unregisterCall(webCallId);
@@ -6113,7 +6137,7 @@ async function startServer() {
           });
 
           try {
-            liveSession = await sessionPromise;
+            liveSession = await withConnectTimeout(sessionPromise, 'Gemini Live connection');
           } catch (connectErr) {
             sessionPromise = null;
             throw connectErr;
@@ -6695,6 +6719,11 @@ async function startServer() {
             });
             liveOps.updateCall(callLog.id, { usage: callLog.usage });
           },
+          onThinkingChange: (thinking) => {
+            liveOps.updateCall(callLog.id, {
+              activity: thinking ? 'thinking' : 'listening',
+            });
+          },
           onError: (errMsg) => {
             logVoiceDiag('telecmi', callLog.id, 'sarvam_error', { error: errMsg });
           },
@@ -6741,10 +6770,11 @@ async function startServer() {
         liveConfig.tools = [{ functionDeclarations }];
       }
 
-      liveSession = await ai.live.connect({
-        model: agent.model,
-        config: liveConfig,
-        callbacks: {
+      liveSession = await withConnectTimeout(
+        ai.live.connect({
+          model: agent.model,
+          config: liveConfig,
+          callbacks: {
           onmessage: (message: LiveServerMessage) => {
             if (isClosing) return;
             const content = message.serverContent;
@@ -6921,7 +6951,9 @@ async function startServer() {
             cleanupTelecmiBridge('completed');
           },
         },
-      });
+      }),
+      'TeleCMI Gemini Live connection'
+      );
 
       if (isClosing) {
         cleanupTelecmiBridge('completed');
@@ -7605,6 +7637,11 @@ async function startServer() {
             });
             liveOps.updateCall(callLog.id, { usage: callLog.usage });
           },
+          onThinkingChange: (thinking) => {
+            liveOps.updateCall(callLog.id, {
+              activity: thinking ? 'thinking' : 'listening',
+            });
+          },
           onError: (errMsg) => {
             logVoiceDiag('sip', callLog.id, 'sarvam_error', { error: errMsg });
           },
@@ -7650,10 +7687,11 @@ async function startServer() {
         liveConfig.tools = [{ functionDeclarations }];
       }
 
-      liveSession = await ai.live.connect({
-        model: agent.model,
-        config: liveConfig,
-        callbacks: {
+      liveSession = await withConnectTimeout(
+        ai.live.connect({
+          model: agent.model,
+          config: liveConfig,
+          callbacks: {
           onmessage: (message: LiveServerMessage) => {
             if (isClosing) return;
             const content = message.serverContent;
@@ -7827,7 +7865,9 @@ async function startServer() {
             cleanupSipBridge('completed');
           },
         },
-      });
+      }),
+      'SIP Gemini Live connection'
+      );
 
       if (agent.behavior?.speakFirstOnConnect) {
         // Shield the opening greeting from pickup line noise/ringback tail while it starts generating & playing

@@ -6,9 +6,10 @@ const SARVAM_STT_WS_BASE = 'wss://api.sarvam.ai/speech-to-text-realtime/ws';
 const SARVAM_TTS_WS_URL =
   'wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true';
 const SARVAM_STT_MODEL = 'saaras:v4';
-const SARVAM_LLM_MODEL = 'gemini-helium';
+const SARVAM_LLM_MODEL = 'gemini-3.5-flash-lite';
 const MAX_HISTORY_MESSAGES = 16;
 const MAX_TOOL_ROUNDS = 4;
+const LLM_ROUND_TIMEOUT_MS = 10_000;
 const TTS_TURN_TIMEOUT_MS = 15_000;
 const TTS_IDLE_AFTER_AUDIO_MS = 1_200;
 
@@ -205,6 +206,7 @@ export interface SarvamRealtimeOptions {
     capturedLead: CustomerLead | null
   ) => void;
   onUsage?: (usage: { inputTokens: number; outputTokens: number; totalTokens: number }) => void;
+  onThinkingChange?: (thinking: boolean) => void;
   onError: (message: string) => void;
   onClose: (code?: number, reason?: string) => void;
 }
@@ -452,13 +454,24 @@ export async function createSarvamRealtimeSession(
       let totalOut = 0;
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const interaction = (await opts.ai.interactions.create({
-          model: SARVAM_LLM_MODEL,
-          system_instruction: `${opts.systemInstruction}\n\nYou are speaking live on a phone call via Sarvam AI Tamil speech synthesis. Reply ONLY with plain spoken words (no markdown, no bullets, no JSON, no emojis). Keep every reply crisp (1 to 2 natural short sentences).`,
-          input: turnInput as never,
-          ...(toolsPayload ? { tools: toolsPayload } : {}),
-          generation_config: { thinking_level: 'minimal' },
-          store: false,
+        let roundTimer: ReturnType<typeof setTimeout> | null = null;
+        const interaction = (await Promise.race([
+          opts.ai.interactions.create({
+            model: SARVAM_LLM_MODEL,
+            system_instruction: `${opts.systemInstruction}\n\nYou are speaking live on a phone call via Sarvam AI Tamil speech synthesis. Reply ONLY with plain spoken words (no markdown, no bullets, no JSON, no emojis). Keep every reply crisp (1 to 2 natural short sentences).`,
+            input: turnInput as never,
+            ...(toolsPayload ? { tools: toolsPayload } : {}),
+            generation_config: { thinking_level: 'minimal' },
+            store: false,
+          }),
+          new Promise<never>((_, reject) => {
+            roundTimer = setTimeout(
+              () => reject(new Error(`LLM turn timed out after ${LLM_ROUND_TIMEOUT_MS}ms`)),
+              LLM_ROUND_TIMEOUT_MS
+            );
+          }),
+        ]).finally(() => {
+          if (roundTimer) clearTimeout(roundTimer);
         })) as {
           output_text?: string;
           steps?: InteractionStepLike[];
@@ -477,7 +490,14 @@ export async function createSarvamRealtimeSession(
         );
 
         if (functionCalls.length === 0) {
-          const text = (interaction.output_text ?? '').trim();
+          const stepText = steps
+            .filter((s) => s.type === 'model_output' && Array.isArray(s.content))
+            .flatMap((s) => s.content ?? [])
+            .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+            .map((part) => part.text ?? '')
+            .join('')
+            .trim();
+          const text = (interaction.output_text ?? stepText).trim();
           if (totalIn > 0 || totalOut > 0) {
             opts.onUsage?.({
               inputTokens: totalIn,
@@ -485,7 +505,7 @@ export async function createSarvamRealtimeSession(
               totalTokens: totalIn + totalOut,
             });
           }
-          log('llm_done', { round, latencyMs: Date.now() - startedAt, chars: text.length });
+          log('llm_done', { model: SARVAM_LLM_MODEL, round, latencyMs: Date.now() - startedAt, chars: text.length });
           return text || fallbackReply;
         }
 
@@ -532,11 +552,14 @@ export async function createSarvamRealtimeSession(
     turnBusy = true;
     try {
       opts.onInputTranscript(text);
+      opts.onThinkingChange?.(true);
       const reply = await runLlmTurn(text);
+      opts.onThinkingChange?.(false);
       if (!closed) {
         await speakText(reply);
       }
     } finally {
+      opts.onThinkingChange?.(false);
       turnBusy = false;
       if (!closed && queuedUtterance) {
         const next = queuedUtterance;

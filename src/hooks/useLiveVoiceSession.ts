@@ -166,7 +166,7 @@ export function useLiveVoiceSession({
     if (!outCtx) return;
 
     if (outCtx.state === 'suspended') {
-      void outCtx.resume();
+      void outCtx.resume().catch(() => undefined);
     }
 
     const float32 = base64Int16ToFloat32(base64Data);
@@ -337,6 +337,9 @@ export function useLiveVoiceSession({
 
         const inputCtx = new AudioCtx({ sampleRate: 16000 });
         const outputCtx = new AudioCtx({ sampleRate: 24000 });
+        // Resume immediately inside the user click gesture so autoplay policy never silences or stalls greetings
+        void inputCtx.resume().catch(() => undefined);
+        void outputCtx.resume().catch(() => undefined);
         inputAudioCtxRef.current = inputCtx;
         outputAudioCtxRef.current = outputCtx;
 
@@ -437,7 +440,8 @@ export function useLiveVoiceSession({
 
             if (msg.type === 'turn_complete') {
               currentTurnRoleRef.current = null;
-              if (activeSourcesRef.current.size === 0) {
+              const outCtx = outputAudioCtxRef.current;
+              if (activeSourcesRef.current.size === 0 || (outCtx && outCtx.state === 'suspended')) {
                 setActivityState('listening');
               }
               return;
