@@ -7,11 +7,20 @@ const SARVAM_TTS_WS_URL =
   'wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true';
 const SARVAM_STT_MODEL = 'saaras:v4';
 const SARVAM_LLM_MODEL = 'gemini-3.5-flash-lite';
-const MAX_HISTORY_MESSAGES = 16;
+const MAX_HISTORY_MESSAGES = 10;
 const MAX_TOOL_ROUNDS = 4;
 const LLM_ROUND_TIMEOUT_MS = 10_000;
 const TTS_TURN_TIMEOUT_MS = 15_000;
-const TTS_IDLE_AFTER_AUDIO_MS = 1_200;
+const TTS_IDLE_AFTER_AUDIO_MS = 700;
+const STT_SILENCE_DURATION_MS = '450';
+const STT_MIN_SPEECH_DURATION_MS = '200';
+const STT_PREFIX_PADDING_MS = '200';
+const STT_SPEECH_END_FALLBACK_MS = 400;
+const TTS_MIN_BUFFER_SIZE = 30;
+const TTS_MAX_CHUNK_LENGTH = 120;
+
+const HOLDING_PHRASE_REGEX =
+  /கொஞ்சம்\s*இருங்க|ஒரு\s*(நிமிஷம்|நொடி)|இருங்க\s*(பாக்கு|பார்க்க|செக்|சொல்)|பாத்?து(ட்டு)?\s*(சொல்றேன்|சொல்லுறேன்|தரேன்)|செக்\s*பண்(ண|ற|ணிட்டு)|பார்த்துச்?\s*சொல்|உடனே\s*(பாத்து|செக்)|one\s*moment|hold\s*on|let\s*me\s*check|checking\s*(now|that|the)|please\s*wait|just\s*a\s*(sec|second|moment)/i;
 
 export const SARVAM_DEFAULT_SPEAKER: SarvamSpeaker = 'priya';
 
@@ -259,8 +268,13 @@ export async function createSarvamRealtimeSession(
   let ttsTurnResolve: (() => void) | null = null;
   let ttsTurnTimer: ReturnType<typeof setTimeout> | null = null;
   let ttsIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let speechEndFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastVadEndAtMs = 0;
   let ttsFirstAudioLogged = false;
   let ttsTurnStartMs = 0;
+  let ttsStreamEnded = true;
+  let ttsGotAudioInTurn = false;
+  let activeTurnStartMs = 0;
 
   const history: ConversationMessage[] = [];
   const pushHistory = (role: 'user' | 'assistant', text: string) => {
@@ -269,6 +283,13 @@ export async function createSarvamRealtimeSession(
     history.push({ role, text: trimmed });
     if (history.length > MAX_HISTORY_MESSAGES) {
       history.splice(0, history.length - MAX_HISTORY_MESSAGES);
+    }
+  };
+
+  const clearSpeechEndFallback = () => {
+    if (speechEndFallbackTimer) {
+      clearTimeout(speechEndFallbackTimer);
+      speechEndFallbackTimer = null;
     }
   };
 
@@ -285,8 +306,19 @@ export async function createSarvamRealtimeSession(
     ttsTurnResolve = null;
     speaking = false;
     greetingInFlight = false;
+    ttsStreamEnded = true;
+    ttsGotAudioInTurn = false;
     opts.onTurnComplete();
     if (resolve) resolve();
+  };
+
+  const armTtsIdleTimer = () => {
+    if (!ttsTurnResolve || !ttsStreamEnded || !ttsGotAudioInTurn) return;
+    if (ttsIdleTimer) clearTimeout(ttsIdleTimer);
+    ttsIdleTimer = setTimeout(() => {
+      log('tts_idle_complete', { idleMs: TTS_IDLE_AFTER_AUDIO_MS });
+      finishTtsTurn();
+    }, TTS_IDLE_AFTER_AUDIO_MS);
   };
 
   const connectTts = (): Promise<void> =>
@@ -332,11 +364,18 @@ export async function createSarvamRealtimeSession(
                 output_audio_codec: 'linear16',
                 speech_sample_rate: 16000,
                 pace,
+                min_buffer_size: TTS_MIN_BUFFER_SIZE,
+                max_chunk_length: TTS_MAX_CHUNK_LENGTH,
               },
             })
           );
           ttsReady = true;
-          log('tts_open', { speaker, lang: ttsLanguageCode, pace });
+          log('tts_open', {
+            speaker,
+            lang: ttsLanguageCode,
+            pace,
+            minBuf: TTS_MIN_BUFFER_SIZE,
+          });
         } catch (err) {
           log('tts_config_error', { error: err instanceof Error ? err.message : String(err) });
         }
@@ -351,23 +390,23 @@ export async function createSarvamRealtimeSession(
             data?: { audio?: string; event_type?: string; message?: string };
           };
           if (msg.type === 'audio' && typeof msg.data?.audio === 'string' && msg.data.audio.length > 0) {
+            ttsGotAudioInTurn = true;
             if (!ttsFirstAudioLogged && ttsTurnStartMs > 0) {
               ttsFirstAudioLogged = true;
-              log('tts_first_audio', { latencyMs: Date.now() - ttsTurnStartMs });
+              log('tts_first_audio', {
+                ttsMs: Date.now() - ttsTurnStartMs,
+                ...(activeTurnStartMs > 0 ? { turnMs: Date.now() - activeTurnStartMs } : {}),
+              });
             }
             const rawAudio = stripWavHeaderIfPresent(Buffer.from(msg.data.audio, 'base64'));
             const pcm24k = resamplePcm16(rawAudio, 16000, 24000);
             opts.onAudio24k(pcm24k);
-            if (ttsTurnResolve) {
-              if (ttsIdleTimer) clearTimeout(ttsIdleTimer);
-              ttsIdleTimer = setTimeout(() => {
-                log('tts_idle_complete', { idleMs: TTS_IDLE_AFTER_AUDIO_MS });
-                finishTtsTurn();
-              }, TTS_IDLE_AFTER_AUDIO_MS);
-            }
+            armTtsIdleTimer();
           } else if (msg.type === 'event' && msg.data?.event_type === 'final') {
-            log('tts_final', { elapsedMs: ttsTurnStartMs > 0 ? Date.now() - ttsTurnStartMs : 0 });
-            finishTtsTurn();
+            if (ttsStreamEnded) {
+              log('tts_final', { elapsedMs: ttsTurnStartMs > 0 ? Date.now() - ttsTurnStartMs : 0 });
+              finishTtsTurn();
+            }
           } else if (msg.type === 'error') {
             log('tts_error', { message: msg.data?.message ?? 'TTS error' });
             opts.onError(msg.data?.message ?? 'Sarvam TTS error');
@@ -396,47 +435,110 @@ export async function createSarvamRealtimeSession(
       });
     });
 
+  const createTtsStreamWriter = () => {
+    let started = false;
+    let available = false;
+    let sentAny = false;
+    let donePromise: Promise<void> | null = null;
+    const spokenParts: string[] = [];
+
+    const ensureStarted = async (): Promise<boolean> => {
+      if (started) return available;
+      started = true;
+      if (!ttsWs || ttsWs.readyState !== WebSocket.OPEN || !ttsReady) {
+        await connectTts();
+      }
+      if (closed || !ttsWs || ttsWs.readyState !== WebSocket.OPEN || !ttsReady) {
+        log('tts_unavailable');
+        available = false;
+        return false;
+      }
+      available = true;
+      speaking = true;
+      ttsStreamEnded = false;
+      ttsGotAudioInTurn = false;
+      ttsFirstAudioLogged = false;
+      ttsTurnStartMs = Date.now();
+      donePromise = new Promise<void>((resolve) => {
+        ttsTurnResolve = resolve;
+        ttsTurnTimer = setTimeout(() => {
+          log('tts_turn_timeout', { timeoutMs: TTS_TURN_TIMEOUT_MS });
+          finishTtsTurn();
+        }, TTS_TURN_TIMEOUT_MS);
+      });
+      return true;
+    };
+
+    return {
+      hasSent: () => sentAny,
+      getSpokenText: () => spokenParts.join(' ').replace(/\s+/g, ' ').trim(),
+      async push(rawChunk: string): Promise<void> {
+        const clean = cleanTextForSpeech(rawChunk);
+        if (!clean || closed) return;
+        const ok = await ensureStarted();
+        if (!ok || closed) return;
+        try {
+          ttsWs?.send(JSON.stringify({ type: 'text', data: { text: clean } }));
+          sentAny = true;
+          spokenParts.push(clean);
+        } catch (err) {
+          log('tts_send_error', { error: err instanceof Error ? err.message : String(err) });
+        }
+      },
+      async end(): Promise<void> {
+        const fullText = spokenParts.join(' ').replace(/\s+/g, ' ').trim();
+        if (fullText) {
+          opts.onOutputTranscript(fullText);
+          pushHistory('assistant', fullText);
+        }
+        if (!started || !available || !sentAny) {
+          opts.onTurnComplete();
+          return;
+        }
+        ttsStreamEnded = true;
+        try {
+          ttsWs?.send(JSON.stringify({ type: 'flush' }));
+        } catch (err) {
+          log('tts_flush_error', { error: err instanceof Error ? err.message : String(err) });
+          finishTtsTurn();
+          return;
+        }
+        armTtsIdleTimer();
+        if (donePromise) await donePromise;
+      },
+    };
+  };
+
   const speakText = async (rawText: string): Promise<void> => {
     const clean = cleanTextForSpeech(rawText);
     if (!clean || closed) return;
-
-    opts.onOutputTranscript(clean);
-    pushHistory('assistant', clean);
-
-    if (!ttsWs || ttsWs.readyState !== WebSocket.OPEN || !ttsReady) {
-      await connectTts();
-    }
-    if (closed || !ttsWs || ttsWs.readyState !== WebSocket.OPEN || !ttsReady) {
-      log('tts_unavailable');
-      opts.onTurnComplete();
-      return;
-    }
-
-    speaking = true;
-    ttsFirstAudioLogged = false;
-    ttsTurnStartMs = Date.now();
-
-    await new Promise<void>((resolve) => {
-      ttsTurnResolve = resolve;
-      ttsTurnTimer = setTimeout(() => {
-        log('tts_turn_timeout', { timeoutMs: TTS_TURN_TIMEOUT_MS });
-        finishTtsTurn();
-      }, TTS_TURN_TIMEOUT_MS);
-      try {
-        ttsWs?.send(JSON.stringify({ type: 'text', data: { text: clean } }));
-        ttsWs?.send(JSON.stringify({ type: 'flush' }));
-      } catch (err) {
-        log('tts_send_error', { error: err instanceof Error ? err.message : String(err) });
-        finishTtsTurn();
-      }
-    });
+    const writer = createTtsStreamWriter();
+    await writer.push(clean);
+    await writer.end();
   };
 
-  const runLlmTurn = async (userText: string): Promise<string> => {
+  const runLlmAndSpeak = async (
+    userText: string,
+    optsTurn?: { echoAsUserTranscript?: boolean }
+  ): Promise<void> => {
     const startedAt = Date.now();
+    activeTurnStartMs = startedAt;
     const fallbackReply = opts.tamilOnly
       ? 'சாரிங்க, ஒரு சின்ன தாமதம் ஆயிடுச்சு. சரியான கொட்டேஷனை வாட்ஸ்அப்ல அனுப்பிடுறோம் இல்லனா நம்ம ஆளுங்க உடனே கால் பண்ணுவாங்கங்க.'
       : 'Sorry for the brief delay. We will confirm the exact quotation on WhatsApp or have our team call you back right away.';
+
+    if (optsTurn?.echoAsUserTranscript !== false) {
+      opts.onInputTranscript(userText);
+    }
+    opts.onThinkingChange?.(true);
+
+    let thinkingCleared = false;
+    const clearThinking = () => {
+      if (!thinkingCleared) {
+        thinkingCleared = true;
+        opts.onThinkingChange?.(false);
+      }
+    };
 
     try {
       const priorMessages = history.slice(-MAX_HISTORY_MESSAGES).map((m) => ({
@@ -450,18 +552,30 @@ export async function createSarvamRealtimeSession(
       pushHistory('user', userText);
 
       const toolsPayload = interactionTools.length > 0 ? interactionTools : undefined;
+      const systemPrompt =
+        `${opts.systemInstruction}\n\n` +
+        `VOICE ENGINE RULES (Sarvam AI Live Phone Call):\n` +
+        `- Reply ONLY with plain spoken words (no markdown, no bullets, no JSON, no emojis).\n` +
+        `- Keep every reply crisp and natural (1 to 2 short sentences max; do not unnecessarily repeat every detail back to the caller).\n` +
+        `- CRITICAL TOOL RULE: Whenever you need to check a price/quotation, look up a customer/order, or send a message, call the tool IMMEDIATELY with ZERO filler text first. NEVER say "கொஞ்சம் இருங்க", "பார்த்து சொல்றேன்", "செக் பண்றேன்", "hold on", or "let me check" without calling the tool in the exact same turn.`;
+
       let totalIn = 0;
       let totalOut = 0;
+      let holdingRetryCount = 0;
+      let replyText = fallbackReply;
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        if (closed) return;
         let roundTimer: ReturnType<typeof setTimeout> | null = null;
+        const roundStartMs = Date.now();
+
         const interaction = (await Promise.race([
           opts.ai.interactions.create({
             model: SARVAM_LLM_MODEL,
-            system_instruction: `${opts.systemInstruction}\n\nYou are speaking live on a phone call via Sarvam AI Tamil speech synthesis. Reply ONLY with plain spoken words (no markdown, no bullets, no JSON, no emojis). Keep every reply crisp (1 to 2 natural short sentences).`,
+            system_instruction: systemPrompt,
             input: turnInput as never,
             ...(toolsPayload ? { tools: toolsPayload } : {}),
-            generation_config: { thinking_level: 'minimal' },
+            generation_config: { thinking_level: 'minimal', max_output_tokens: 140 },
             store: false,
           }),
           new Promise<never>((_, reject) => {
@@ -497,7 +611,33 @@ export async function createSarvamRealtimeSession(
             .map((part) => part.text ?? '')
             .join('')
             .trim();
-          const text = (interaction.output_text ?? stepText).trim();
+          const finalText = (interaction.output_text ?? stepText).trim();
+
+          // Critical anti-stall guard: if the model said "கொஞ்சம் இருங்க / checking now" without
+          // actually calling a tool, force an immediate retry instead of leaving dead silence!
+          if (
+            toolsPayload &&
+            holdingRetryCount < 1 &&
+            finalText &&
+            HOLDING_PHRASE_REGEX.test(finalText)
+          ) {
+            holdingRetryCount += 1;
+            log('llm_holding_phrase_retry', { round, chars: finalText.length });
+            turnInput.push(
+              { type: 'model_output', content: [{ type: 'text', text: finalText }] },
+              {
+                type: 'user_input',
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Do NOT tell the caller to wait without calling a tool. Call the required tool RIGHT NOW with the details already provided, or give the final answer immediately in 1-2 short sentences.',
+                  },
+                ],
+              }
+            );
+            continue;
+          }
+
           if (totalIn > 0 || totalOut > 0) {
             opts.onUsage?.({
               inputTokens: totalIn,
@@ -505,15 +645,25 @@ export async function createSarvamRealtimeSession(
               totalTokens: totalIn + totalOut,
             });
           }
-          log('llm_done', { model: SARVAM_LLM_MODEL, round, latencyMs: Date.now() - startedAt, chars: text.length });
-          return text || fallbackReply;
+
+          log('llm_done', {
+            model: SARVAM_LLM_MODEL,
+            round,
+            roundMs: Date.now() - roundStartMs,
+            totalLlmMs: Date.now() - startedAt,
+            chars: finalText.length,
+          });
+          replyText = finalText || fallbackReply;
+          break;
         }
 
         log('llm_tool_calls', {
           round,
           tools: functionCalls.map((c) => c.name).join(','),
+          roundMs: Date.now() - roundStartMs,
         });
 
+        const toolStartMs = Date.now();
         const resultSteps = await Promise.all(
           functionCalls.map(async (call) => {
             const toolArgs =
@@ -528,19 +678,36 @@ export async function createSarvamRealtimeSession(
             };
           })
         );
+        log('llm_tool_done', {
+          round,
+          latencyMs: Date.now() - toolStartMs,
+          count: resultSteps.length,
+        });
 
+        // Push full canonical interaction.steps (including thought_signature) so round 2 succeeds
         turnInput.push(...steps, ...resultSteps);
       }
 
-      log('llm_max_rounds_reached', { latencyMs: Date.now() - startedAt });
-      return fallbackReply;
+      clearThinking();
+      if (!closed) {
+        await speakText(replyText);
+      }
     } catch (err) {
       log('llm_error', { error: err instanceof Error ? err.message : String(err) });
-      return fallbackReply;
+      clearThinking();
+      if (!closed) {
+        await speakText(fallbackReply);
+      }
+    } finally {
+      clearThinking();
+      activeTurnStartMs = 0;
     }
   };
 
-  const handleCompleteUserUtterance = async (rawText: string) => {
+  const handleCompleteUserUtterance = async (
+    rawText: string,
+    turnOpts?: { echoAsUserTranscript?: boolean }
+  ) => {
     const text = rawText.trim();
     if (!text || closed) return;
 
@@ -551,13 +718,7 @@ export async function createSarvamRealtimeSession(
 
     turnBusy = true;
     try {
-      opts.onInputTranscript(text);
-      opts.onThinkingChange?.(true);
-      const reply = await runLlmTurn(text);
-      opts.onThinkingChange?.(false);
-      if (!closed) {
-        await speakText(reply);
-      }
+      await runLlmAndSpeak(text, turnOpts);
     } finally {
       opts.onThinkingChange?.(false);
       turnBusy = false;
@@ -582,7 +743,10 @@ export async function createSarvamRealtimeSession(
         encoding: 'linear16',
         sample_rate: '16000',
         endpointing: 'vad',
-        stream_type: 'balanced',
+        stream_type: 'fast',
+        silence_duration_ms: STT_SILENCE_DURATION_MS,
+        min_speech_duration_ms: STT_MIN_SPEECH_DURATION_MS,
+        prefix_padding_ms: STT_PREFIX_PADDING_MS,
       });
       const sttUrl = `${SARVAM_STT_WS_BASE}?${params.toString()}`;
       let settled = false;
@@ -610,7 +774,12 @@ export async function createSarvamRealtimeSession(
         clearTimeout(openTimeout);
         sttReady = true;
         sttReconnectCount = 0;
-        log('stt_open', { model: SARVAM_STT_MODEL, lang: languageCode });
+        log('stt_open', {
+          model: SARVAM_STT_MODEL,
+          lang: languageCode,
+          streamType: 'fast',
+          silenceMs: STT_SILENCE_DURATION_MS,
+        });
         for (const chunk of pendingPcmChunks) {
           try {
             socket.send(chunk, { binary: true });
@@ -637,17 +806,37 @@ export async function createSarvamRealtimeSession(
           const eventName = msg.event ?? msg.type ?? '';
           const transcriptText = (msg.transcript ?? msg.text ?? '').trim();
 
-          if (eventName === 'transcript.partial' && transcriptText) {
+          if (eventName === 'vad.speech_start') {
+            clearSpeechEndFallback();
+          } else if (eventName === 'transcript.partial' && transcriptText) {
             latestPartialTranscript = transcriptText;
           } else if (eventName === 'transcript.final') {
+            clearSpeechEndFallback();
             const finalUtterance = transcriptText || latestPartialTranscript;
             latestPartialTranscript = '';
+            const sttWaitMs = lastVadEndAtMs > 0 ? Date.now() - lastVadEndAtMs : undefined;
+            lastVadEndAtMs = 0;
             if (finalUtterance) {
-              log('stt_final', { chars: finalUtterance.length });
+              log('stt_final', { chars: finalUtterance.length, sttWaitMs });
               void handleCompleteUserUtterance(finalUtterance);
             }
-          } else if (eventName === 'vad.speech_end' && latestPartialTranscript && !turnBusy) {
-            // Brief grace window handled by Sarvam; transcript.final normally follows immediately
+          } else if (eventName === 'vad.speech_end') {
+            lastVadEndAtMs = Date.now();
+            clearSpeechEndFallback();
+            if (latestPartialTranscript) {
+              speechEndFallbackTimer = setTimeout(() => {
+                speechEndFallbackTimer = null;
+                if (closed || !latestPartialTranscript) return;
+                const fallbackUtterance = latestPartialTranscript;
+                latestPartialTranscript = '';
+                lastVadEndAtMs = 0;
+                log('stt_partial_flushed_after_vad_end', {
+                  chars: fallbackUtterance.length,
+                  waitMs: STT_SPEECH_END_FALLBACK_MS,
+                });
+                void handleCompleteUserUtterance(fallbackUtterance);
+              }, STT_SPEECH_END_FALLBACK_MS);
+            }
           } else if (msg.code && msg.message) {
             log('stt_error_event', { code: msg.code, fatal: msg.is_fatal, message: msg.message });
             if (msg.is_fatal) {
@@ -668,6 +857,7 @@ export async function createSarvamRealtimeSession(
 
       socket.on('close', (code, reasonBuf) => {
         clearTimeout(openTimeout);
+        clearSpeechEndFallback();
         sttReady = false;
         if (sttWs === socket) sttWs = null;
         const reason = reasonBuf.toString('utf8');
@@ -732,24 +922,7 @@ export async function createSarvamRealtimeSession(
     sendTextTurn(text: string, sendOpts?: { echoAsUserTranscript?: boolean }) {
       const clean = text.trim();
       if (!clean || closed) return;
-      if (sendOpts?.echoAsUserTranscript === false) {
-        void (async () => {
-          turnBusy = true;
-          try {
-            const reply = await runLlmTurn(clean);
-            if (!closed) await speakText(reply);
-          } finally {
-            turnBusy = false;
-            if (!closed && queuedUtterance) {
-              const next = queuedUtterance;
-              queuedUtterance = null;
-              void handleCompleteUserUtterance(next);
-            }
-          }
-        })();
-        return;
-      }
-      void handleCompleteUserUtterance(clean);
+      void handleCompleteUserUtterance(clean, sendOpts);
     },
     isSpeaking() {
       return speaking || greetingInFlight;
@@ -761,6 +934,7 @@ export async function createSarvamRealtimeSession(
       ttsReady = false;
       greetingInFlight = false;
       pendingPcmChunks = [];
+      clearSpeechEndFallback();
       if (ttsTurnTimer) {
         clearTimeout(ttsTurnTimer);
         ttsTurnTimer = null;
